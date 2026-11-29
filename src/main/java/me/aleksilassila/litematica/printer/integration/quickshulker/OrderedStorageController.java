@@ -1,6 +1,7 @@
 package me.aleksilassila.litematica.printer.integration.quickshulker;
 
 import me.aleksilassila.litematica.printer.I18n;
+import me.aleksilassila.litematica.printer.config.Configs;
 import me.aleksilassila.litematica.printer.runtime.RuntimeAccess;
 import me.aleksilassila.litematica.printer.utils.minecraft.MessageUtils;
 import me.aleksilassila.litematica.printer.utils.mods.ModLoadUtils;
@@ -8,7 +9,6 @@ import me.aleksilassila.litematica.printer.utils.mods.ShulkerUtils;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.inventory.AbstractContainerMenu;
-import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -31,7 +31,10 @@ final class OrderedStorageController {
     private final Supplier<Set<Item>> neededItems;
     private final List<OrderedStorageEntry> trackedItems = new ArrayList<>();
     private final RestoreSession<OrderedStorageEntry> restoreSession = new RestoreSession<>();
-    private final OrderedStorageDrain drain = new OrderedStorageDrain();
+    private final OrderedStorageDrain drain = new OrderedStorageDrain(this::returnsEnabled);
+    private final StoppedWorkReturns stopped = new StoppedWorkReturns();
+    private OrderedStorageOrigin openOrigin;
+    private boolean stoppedOpening;
     private long nextRestoreTick = Long.MIN_VALUE;
 
     OrderedStorageController(Minecraft client, Supplier<Set<Item>> neededItems, QuickShulkerContainerSession containerSession) {
@@ -40,13 +43,8 @@ final class OrderedStorageController {
         this.neededItems = neededItems;
     }
 
-    public void newItem(
-            ItemStack itemStack,
-            ItemStack sourceShulker,
-            int sourceContainerSlot,
-            int shulkerInventoryMenuSlot,
-            int playerInventorySlot
-    ) {
+    public void newItem(ItemStack itemStack, ItemStack sourceShulker, int sourceContainerSlot,
+                        int shulkerInventoryMenuSlot, int playerInventorySlot) {
         if (itemStack == null || itemStack.isEmpty()
                 || sourceContainerSlot < 0
                 || shulkerInventoryMenuSlot < 0
@@ -54,41 +52,22 @@ final class OrderedStorageController {
                 || playerInventorySlot >= 36) {
             return;
         }
+        var entry = new OrderedStorageEntry(itemStack, sourceShulker, sourceContainerSlot,
+                shulkerInventoryMenuSlot, playerInventorySlot, currentGameTick());
+        stopped.noteWithdrawal(client, entry);
+        if (containerSession.ownsCurrentMenu()) {
+            entry.origin = OrderedStorageOrigin.afterWithdrawal(entry, trackedItems, client.player.containerMenu);
+        }
         this.trackedItems.removeIf(statistics -> statistics.playerInventorySlot == playerInventorySlot);
-        this.trackedItems.add(new OrderedStorageEntry(
-                itemStack,
-                sourceShulker,
-                sourceContainerSlot,
-                shulkerInventoryMenuSlot,
-                playerInventorySlot,
-                currentGameTick()
-        ));
-        markPrinterActivity();
+        this.trackedItems.add(entry);
+        restoreSession.markActivity(currentGameTick());
         yieldToWork();
     }
 
     public void moveTrackedItem(int oldPlayerSlot, int newPlayerSlot) {
-        OrderedStorageEntry moved = null;
-        for (OrderedStorageEntry statistics : this.trackedItems) {
-            if (statistics.playerInventorySlot == oldPlayerSlot) {
-                moved = statistics;
-                break;
-            }
-        }
-        if (moved == null) {
-            return;
-        }
-        if (newPlayerSlot < 0 || newPlayerSlot >= 36) {
-            this.trackedItems.remove(moved);
-            if (this.restoreSession.pending() == moved) {
-                clearPendingRestore();
-            }
-            return;
-        }
-        OrderedStorageEntry movedRecord = moved;
-        this.trackedItems.removeIf(statistics -> statistics != movedRecord
-                && statistics.playerInventorySlot == newPlayerSlot);
-        moved.playerInventorySlot = newPlayerSlot;
+        if (returnsAfterStop()) trackedItems.stream().filter(entry -> entry.playerInventorySlot == oldPlayerSlot)
+                .findFirst().ifPresent(entry -> stopped.moved(entry, newPlayerSlot, client.player));
+        OrderedStorageTracking.move(trackedItems, restoreSession, oldPlayerSlot, newPlayerSlot);
     }
 
     public void onMainHandUse(LocalPlayer player) {
@@ -97,24 +76,7 @@ final class OrderedStorageController {
         }
         long currentTick = currentGameTick();
         this.restoreSession.markActivity(currentTick);
-        int selectedSlot = me.aleksilassila.litematica.printer.utils.InventoryUtils
-                .getSelectedSlot(player.getInventory());
-        ItemStack mainHandStack = player.getMainHandItem();
-        OrderedStorageEntry statistics = OrderedStorageTracking.findAtSlot(
-                this.trackedItems, selectedSlot, mainHandStack);
-        if (statistics == null) {
-            for (OrderedStorageEntry candidate : this.trackedItems) {
-                if (!OrderedStorageTracking.isValid(player, candidate)
-                        && OrderedStorageStacks.matches(candidate.itemStack, mainHandStack)) {
-                    candidate.playerInventorySlot = selectedSlot;
-                    statistics = candidate;
-                    break;
-                }
-            }
-        }
-        if (statistics != null) {
-            statistics.markUsed(currentTick);
-        }
+        OrderedStorageTracking.markMainHandUsed(this.trackedItems, player, currentTick);
     }
 
     /**
@@ -135,42 +97,25 @@ final class OrderedStorageController {
                 || !player.containerMenu.equals(player.inventoryMenu)) {
             return this.restoreSession.hasPending();
         }
+        boolean afterStop = returnsAfterStop();
+        if (afterStop && !StoppedWorkReturns.manualInputIdle(client)) return this.restoreSession.hasPending();
         if (this.restoreSession.hasPending()) {
             if (!this.restoreSession.isWaitingForContainer()) {
                 openPendingShulker();
             }
             return true;
         }
-        if (shouldYieldNewRestore()) return false;
-
-        OrderedStorageTracking.reconcile(this.trackedItems, player);
-        if (this.trackedItems.isEmpty()) {
-            this.restoreSession.clearPressureRecovery();
-            this.restoreSession.clearActivity();
-            return false;
+        if (afterStop) {
+            if (!canContinueIdleReturn()) return false;
+            return scheduleRestore(player, currentGameTick(), true, true);
         }
+        if (!Configs.Core.WORK_SWITCH.getBooleanValue() || shouldYieldNewRestore()) return false;
 
-        long currentTick = client.level.getGameTime();
-        OrderedStoragePolicy.normalizeActivityTicks(this.restoreSession, this.trackedItems, currentTick);
-        int freeSlots = OrderedStoragePolicy.countEmptyInventorySlots(player);
-        updatePressureRecovery(freeSlots);
-        if (this.restoreSession.isPressureRecoveryActive()) {
-            boolean emergency = freeSlots <= EMERGENCY_FREE_SLOTS;
-            return scheduleRestore(player, currentTick, emergency, false);
-        }
-        if (!this.neededItems.get().isEmpty()) {
-            return false;
-        }
-
-        if (currentTick - this.restoreSession.lastActivityTick() < IDLE_RESTORE_DELAY_TICKS) {
-            return false;
-        }
-
-        return scheduleRestore(player, currentTick, false, true);
+        return scheduleMaintenance(player, false);
     }
 
     public boolean tryRestoreForInventoryPressure() {
-        if (deferUnopenedRestoreForBedrock()) {
+        if (!Configs.Core.WORK_SWITCH.getBooleanValue() || deferUnopenedRestoreForBedrock()) {
             return false;
         }
         LocalPlayer player = client.player;
@@ -179,22 +124,53 @@ final class OrderedStorageController {
             return false;
         }
         if (!this.restoreSession.hasPending() && shouldYieldNewRestore()) return false;
+        return scheduleMaintenance(player, true);
+    }
+
+    private boolean scheduleMaintenance(LocalPlayer player, boolean pressureOnly) {
         OrderedStorageTracking.reconcile(this.trackedItems, player);
         if (this.trackedItems.isEmpty()) {
             this.restoreSession.clearPressureRecovery();
+            if (!pressureOnly) this.restoreSession.clearActivity();
             return false;
         }
         long currentTick = client.level.getGameTime();
         OrderedStoragePolicy.normalizeActivityTicks(this.restoreSession, this.trackedItems, currentTick);
         int freeSlots = OrderedStoragePolicy.countEmptyInventorySlots(player);
-        updatePressureRecovery(freeSlots);
-        return this.restoreSession.isPressureRecoveryActive()
-                && scheduleRestore(player, currentTick, freeSlots <= EMERGENCY_FREE_SLOTS, false);
+        this.restoreSession.updatePressureRecovery(freeSlots, PRESSURE_TRIGGER_FREE_SLOTS, PRESSURE_TARGET_FREE_SLOTS);
+        if (this.restoreSession.isPressureRecoveryActive())
+            return scheduleRestore(player, currentTick, freeSlots <= EMERGENCY_FREE_SLOTS, false);
+        return !pressureOnly && neededItems.get().isEmpty()
+                && currentTick - restoreSession.lastActivityTick() >= IDLE_RESTORE_DELAY_TICKS
+                && scheduleRestore(player, currentTick, false, true);
     }
 
     public boolean hasPendingRestore() {
         return this.drain.active() || this.restoreSession.hasPending();
     }
+
+    boolean beginStoppedReturns(boolean pendingWithdrawal, int movingHotbarSlot) {
+        return Configs.Placement.QUICK_SHULKER.getBooleanValue() && Configs.Placement.STORE_ORDERLY.getBooleanValue()
+                && stopped.begin(client, trackedItems, pendingWithdrawal, movingHotbarSlot);
+    }
+
+    boolean returnsAfterStop() {
+        if (!Configs.Placement.QUICK_SHULKER.getBooleanValue() || !Configs.Placement.STORE_ORDERLY.getBooleanValue()) {
+            stopped.disable(trackedItems);
+            return false;
+        }
+        return stopped.active(client, trackedItems, hasPendingRestore(), drain.active() ? restoreSession.pending() : null);
+    }
+    boolean hasTrackedReturns() { return !trackedItems.isEmpty(); }
+    boolean returnsEnabled() {
+        return Configs.Placement.QUICK_SHULKER.getBooleanValue() && Configs.Placement.STORE_ORDERLY.getBooleanValue()
+                && (Configs.Core.WORK_SWITCH.getBooleanValue() || returnsAfterStop());
+    }
+    void endStoppedReturns() {
+        stopped.active(client, trackedItems, hasPendingRestore(), drain.active() ? restoreSession.pending() : null);
+        stopped.end();
+    }
+    void finishStoppedWithdrawal() { stopped.finishWithdrawal(); }
 
     /** Observe activity before acquiring leases, including ticks when bedrock owns the main hand. */
     boolean deferUnopenedRestoreForBedrock() {
@@ -202,12 +178,12 @@ final class OrderedStorageController {
         if (runtime == null || runtime.bedrockEngine() == null || !runtime.bedrockEngine().hasActiveWork()) {
             return false;
         }
-        markPrinterActivity();
+        restoreSession.markActivity(currentGameTick());
         // A sent open or return click still owns its menu/cursor until it safely settles.
         if (this.drain.active() || this.restoreSession.isWaitingForContainer()) {
             return false;
         }
-        clearPendingRestore();
+        this.restoreSession.clearPending();
         return true;
     }
 
@@ -217,7 +193,7 @@ final class OrderedStorageController {
     boolean onInventoryContent(int id, java.util.List<ItemStack> items, ItemStack cursor) {
         if (client.player == null || !this.drain.observe(client, id,
                 client.player.containerMenu.getStateId(), items, cursor)) return false;
-        if (!this.drain.active()) finishPendingRestore(this.drain.restored());
+        if (!this.drain.active()) finishDrain();
         return true;
     }
 
@@ -225,6 +201,18 @@ final class OrderedStorageController {
 
     public boolean isWaitingForRestoreContainer() {
         return this.restoreSession.isWaitingForContainer();
+    }
+
+    boolean canConfirmRestoreOpening() {
+        return !stoppedOpening || StoppedWorkReturns.originalBoxSlot(restoreSession.pending(), client.player) >= 0;
+    }
+
+    void rejectRestoreContainer() {
+        // Retain the borrowed stack for a later return to a different box.
+        retryPendingRestore();
+        this.restoreSession.clearPending();
+        this.automatedContainerId = -1;
+        yieldToWork();
     }
 
     /**
@@ -246,9 +234,25 @@ final class OrderedStorageController {
 
         OrderedStorageEntry statistics = this.restoreSession.pending();
         this.restoreSession.stopContainerWait();
-        int playerMenuSlot = OrderedStorageStacks.findPlayerInventoryMenuSlot(menu, statistics);
+        var origin = statistics.origin;
+        openOrigin = origin != null && statistics.shulkerInventoryMenuSlot == origin.inventoryMenuSlot
+                && containerSession.ownsCurrentMenu() && origin.beginReturn(player, menu) ? origin : null;
+        if (stoppedOpening && openOrigin == null) {
+            rejectRestoreContainer();
+            if (containerSession.ownsCurrentMenu()) player.closeContainer();
+            return;
+        }
+        stoppedOpening = false;
+        returnStack(menu, statistics);
+    }
+
+    private void returnStack(AbstractContainerMenu menu, OrderedStorageEntry statistics) {
+        LocalPlayer player = client.player;
+        int playerMenuSlot = !Configs.Core.WORK_SWITCH.getBooleanValue()
+                ? stopped.sourceSlot(statistics, player, menu)
+                : OrderedStorageStacks.findPlayerInventoryMenuSlot(menu, statistics);
         if (playerMenuSlot < 0) {
-            finishPendingRestore(false);
+            failPendingRestore();
             player.closeContainer();
             return;
         }
@@ -256,19 +260,12 @@ final class OrderedStorageController {
         Slot playerSlot = menu.slots.get(playerMenuSlot);
         ItemStack returningStack = playerSlot.getItem().copy();
         List<Integer> destinations = OrderedStorageStacks.buildRestoreDestinations(menu, statistics, returningStack);
-        int totalCapacity = 0;
-        for (int destination : destinations) {
-            totalCapacity += OrderedStorageStacks.availableCapacity(menu.slots.get(destination), returningStack);
-            if (totalCapacity >= returningStack.getCount()) {
-                break;
-            }
-        }
         if (!OrderedStorageStacks.matches(statistics.itemStack, returningStack)) {
-            finishPendingRestore(false);
+            failPendingRestore();
             player.closeContainer();
             return;
         }
-        if (totalCapacity < returningStack.getCount()) {
+        if (!OrderedStorageStacks.canFit(menu, destinations, returningStack)) {
             retryPendingRestore();
             player.closeContainer();
             return;
@@ -282,7 +279,7 @@ final class OrderedStorageController {
     public void tick() {
         if (this.drain.active()) {
             this.drain.tick(client);
-            if (!this.drain.active()) finishPendingRestore(this.drain.restored());
+            if (!this.drain.active()) finishDrain();
             return;
         }
         if (!this.restoreSession.tickContainerTimeout()) {
@@ -292,26 +289,65 @@ final class OrderedStorageController {
         retryPendingRestore();
         ShulkerUtils.recoverFailedOpen();
         ModLoadUtils.closeScreen = 0;
-        if (player != null && !player.containerMenu.equals(player.inventoryMenu)
-                && player.containerMenu.containerId == automatedContainerId) {
+        if (player != null && this.containerSession.ownsCurrentMenu()) {
             player.closeContainer();
         }
     }
 
     public void reset() {
+        stopped.reset();
+        stoppedOpening = false;
         this.drain.cancel();
+        this.openOrigin = null;
         this.automatedContainerId = -1;
         this.trackedItems.clear();
         this.restoreSession.reset();
         this.nextRestoreTick = Long.MIN_VALUE;
     }
 
-    private long currentGameTick() {
-        return client.level == null ? 0L : client.level.getGameTime();
+    private void finishDrain() {
+        if (!drain.restored()) {
+            openOrigin = null;
+            failPendingRestore();
+            return;
+        }
+
+        var completed = restoreSession.clearPending();
+        trackedItems.remove(completed);
+        boolean pressure = restoreSession.isPressureRecoveryActive();
+        var player = client.player;
+        if (pressure && OrderedStoragePolicy.countEmptyInventorySlots(player) >= PRESSURE_TARGET_FREE_SLOTS) {
+            restoreSession.clearPressureRecovery();
+        }
+        var menu = player.containerMenu;
+        if (completed != null && openOrigin != null && containerSession.ownsCurrentMenu()
+                && openOrigin.confirmReturn(player, menu)) {
+            boolean afterStop = returnsAfterStop();
+            if ((!pressure || afterStop) && canContinueIdleReturn()) {
+                var next = openOrigin.nextReturn(trackedItems, player, menu, currentGameTick(), afterStop ? 0 : RECENT_USE_PROTECTION_TICKS);
+                if (next != null) {
+                    restoreSession.schedule(next);
+                    returnStack(menu, next);
+                    return;
+                }
+            }
+        }
+        openOrigin = null;
+        yieldToWork();
+        player.closeContainer();
     }
 
-    private void markPrinterActivity() {
-        this.restoreSession.markActivity(currentGameTick());
+    private boolean canContinueIdleReturn() {
+        var runtime = RuntimeAccess.currentOrNull();
+        return !trackedItems.isEmpty() && returnsEnabled()
+                && neededItems.get().isEmpty() && (runtime == null || !runtime.materialRequests().isBusy())
+                && (returnsAfterStop() ? StoppedWorkReturns.manualInputIdle(client)
+                                      : currentGameTick() - restoreSession.lastActivityTick() >= IDLE_RESTORE_DELAY_TICKS)
+                && !deferUnopenedRestoreForBedrock();
+    }
+
+    private long currentGameTick() {
+        return client.level == null ? 0L : client.level.getGameTime();
     }
 
     private void yieldToWork() {
@@ -327,49 +363,22 @@ final class OrderedStorageController {
         return false;
     }
 
-    private void updatePressureRecovery(int freeSlots) {
-        this.restoreSession.updatePressureRecovery(
-                freeSlots,
-                PRESSURE_TRIGGER_FREE_SLOTS,
-                PRESSURE_TARGET_FREE_SLOTS
-        );
-    }
-
-    private boolean scheduleRestore(
-            LocalPlayer player,
-            long currentTick,
-            boolean allowRecentlyUsed,
-            boolean allowCurrentMainHand
-    ) {
+    private boolean scheduleRestore(LocalPlayer player, long currentTick, boolean allowRecentlyUsed,
+                                    boolean allowCurrentMainHand) {
         if (this.restoreSession.hasPending()) {
             if (!this.restoreSession.isWaitingForContainer()) {
                 openPendingShulker();
             }
             return true;
         }
-        OrderedStorageEntry selected = OrderedStoragePolicy.selectRestoreCandidate(
-                player,
-                this.trackedItems,
-                this.neededItems.get(),
-                currentTick,
-                RECENT_USE_PROTECTION_TICKS,
-                allowRecentlyUsed,
-                allowCurrentMainHand
-        );
+        OrderedStorageEntry selected = OrderedStoragePolicy.selectRestoreCandidate(player, trackedItems,
+                neededItems.get(), currentTick, RECENT_USE_PROTECTION_TICKS, allowRecentlyUsed, allowCurrentMainHand);
         if (selected == null) {
             return false;
         }
         this.restoreSession.schedule(selected);
         openPendingShulker();
         return this.restoreSession.hasPending();
-    }
-
-    private void clearPressureRecoveryIfSatisfied() {
-        LocalPlayer player = client.player;
-        if (player != null
-                && OrderedStoragePolicy.countEmptyInventorySlots(player) >= PRESSURE_TARGET_FREE_SLOTS) {
-            this.restoreSession.clearPressureRecovery();
-        }
     }
 
     private void openPendingShulker() {
@@ -381,15 +390,18 @@ final class OrderedStorageController {
                 || !player.containerMenu.equals(player.inventoryMenu)) {
             return;
         }
-        OrderedStorageTracking.reconcile(this.trackedItems, player);
+        boolean afterStop = !Configs.Core.WORK_SWITCH.getBooleanValue();
+        if (afterStop && !returnsAfterStop()) return;
+        if (!afterStop) OrderedStorageTracking.reconcile(this.trackedItems, player);
         if (!this.trackedItems.contains(pendingRestore)) {
-            clearPendingRestore();
+            this.restoreSession.clearPending();
             return;
         }
 
-        int shulkerMenuSlot = OrderedStorageStacks.findBestShulkerMenuSlot(player, pendingRestore);
+        int shulkerMenuSlot = afterStop ? StoppedWorkReturns.originalBoxSlot(pendingRestore, player)
+                : OrderedStorageStacks.findBestShulkerMenuSlot(player, pendingRestore);
         if (shulkerMenuSlot < 0) {
-            finishPendingRestore(false);
+            failPendingRestore();
             return;
         }
         pendingRestore.shulkerInventoryMenuSlot = shulkerMenuSlot;
@@ -402,35 +414,24 @@ final class OrderedStorageController {
             retryPendingRestore();
             return;
         }
+        stoppedOpening = afterStop;
         ModLoadUtils.closeScreen++;
         this.restoreSession.beginContainerWait(RESTORE_TIMEOUT_TICKS);
     }
 
-    private void finishPendingRestore(boolean success) {
-        OrderedStorageEntry completed = this.restoreSession.pending();
-        clearPendingRestore();
+    private void failPendingRestore() {
+        trackedItems.remove(restoreSession.clearPending());
         yieldToWork();
-        if (completed != null) {
-            this.trackedItems.remove(completed);
-        }
-        if (success) {
-            clearPressureRecoveryIfSatisfied();
-        }
-        if (!success) {
-            MessageUtils.setOverlayMessage(I18n.INVENTORY_RESTORE_FAILED.getName(), false);
-        }
+        MessageUtils.setOverlayMessage(I18n.INVENTORY_RESTORE_FAILED.getName(), false);
     }
 
     private void retryPendingRestore() {
+        stoppedOpening = false;
         OrderedStorageEntry pendingRestore = this.restoreSession.pending();
         if (pendingRestore != null && pendingRestore.shulkerInventoryMenuSlot >= 0) {
             pendingRestore.attemptedShulkerMenuSlots.add(pendingRestore.shulkerInventoryMenuSlot);
         }
         this.restoreSession.stopContainerWait();
-    }
-
-    private void clearPendingRestore() {
-        this.restoreSession.clearPending();
     }
 
 }

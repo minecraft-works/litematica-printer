@@ -19,8 +19,10 @@ import me.aleksilassila.litematica.printer.core.diagnostics.RuntimeTiming;
 import me.aleksilassila.litematica.printer.core.runtime.FeatureLifecycle;
 import me.aleksilassila.litematica.printer.core.runtime.RuntimeEpoch;
 import me.aleksilassila.litematica.printer.handler.InventoryAvailabilityTracker;
+import me.aleksilassila.litematica.printer.handler.TickContext;
 import me.aleksilassila.litematica.printer.handler.handlers.PrintHandler;
 import me.aleksilassila.litematica.printer.handler.handlers.print.PrintTargetScheduler;
+import me.aleksilassila.litematica.printer.handler.handlers.print.PrintWorkflowScheduler;
 import me.aleksilassila.litematica.printer.handler.scan.ScanEngine;
 import me.aleksilassila.litematica.printer.integration.inventory.InventoryProvider;
 import me.aleksilassila.litematica.printer.integration.inventory.MaterialRequest;
@@ -30,6 +32,7 @@ import me.aleksilassila.litematica.printer.integration.litematica.LitematicaAdap
 import me.aleksilassila.litematica.printer.printer.ActionManager;
 import me.aleksilassila.litematica.printer.printer.MissingMaterialTracker;
 import me.aleksilassila.litematica.printer.printer.PrinterBox;
+import me.aleksilassila.litematica.printer.printer.SchematicBlockContext;
 import me.aleksilassila.litematica.printer.printer.action.ActionBroker;
 import me.aleksilassila.litematica.printer.printer.action.PlacementPolicy;
 import me.aleksilassila.litematica.printer.runtime.PrinterRuntime;
@@ -37,6 +40,7 @@ import me.aleksilassila.litematica.printer.utils.CooldownUtils;
 import me.aleksilassila.litematica.printer.utils.InventoryUtils;
 import me.aleksilassila.litematica.printer.utils.minecraft.NetworkUtils;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
@@ -44,9 +48,13 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.TagKey;
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
+import net.minecraft.world.attribute.EnvironmentAttributeSystem;
+import net.minecraft.world.attribute.EnvironmentAttributes;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
@@ -59,6 +67,9 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static me.aleksilassila.litematica.printer.handler.handlers.bedrock.BedrockPlacementRegressionTest.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -70,13 +81,17 @@ class PrintReadyResidualFastPathTest {
 
     @BeforeAll static void bootstrap() { BedrockPlacementRegressionTest.bootstrap(); }
 
-    @Test void nextPreviewReadsOnlyQueueMetadataAndClearsWhenMovingOrSwitchingModes() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void operationHistoryAndNextPreviewCanBeUsedIndependently(boolean historyOn, boolean previewOn) throws Exception {
         boolean oldHighlights = Configs.Highlight.ENABLED.getBooleanValue();
+        boolean oldPreview = Configs.Highlight.NEXT_ENABLED.getBooleanValue();
         boolean oldWork = Configs.Core.WORK_SWITCH.getBooleanValue();
         var oldMode = Configs.Core.WORK_MODE_TYPE.getOptionListValue();
         var oldWorkingMode = Configs.Core.WORK_MODE.getOptionListValue();
         try (var f = new FastPathFixture(4096, new PrinterBox(0, 0, 0, 15, 15, 15))) {
-            Configs.Highlight.ENABLED.setBooleanValue(true);
+            Configs.Highlight.ENABLED.setBooleanValue(historyOn);
+            Configs.Highlight.NEXT_ENABLED.setBooleanValue(previewOn);
             Configs.Core.WORK_SWITCH.setBooleanValue(true);
             Configs.Core.WORK_MODE.setOptionListValue(me.aleksilassila.litematica.printer.enums.WorkingModeType.SINGLE);
             Configs.Core.WORK_MODE_TYPE.setOptionListValue(me.aleksilassila.litematica.printer.enums.PrintModeType.PRINTER);
@@ -84,8 +99,14 @@ class PrintReadyResidualFastPathTest {
             set(f.runtime, PrinterRuntime.class, "operationHighlights", trace);
             f.handler.playerInteractionBox.set(f.scope);
             f.dispatchFirstResidual();
-            assertEquals(me.aleksilassila.litematica.printer.enums.HighlightType.PLACE, trace.snapshot(5000).getFirst().type());
+            var operations = trace.snapshot(5000);
+            assertEquals(historyOn, !operations.isEmpty());
+            if (historyOn) assertEquals(me.aleksilassila.litematica.printer.enums.HighlightType.PLACE, operations.getFirst().type());
             var preview = f.handler.nextIterationPreview();
+            if (!previewOn) {
+                assertNull(preview);
+                return;
+            }
             assertNotNull(preview);
             assertTrue(preview.knownTarget());
             assertEquals(RESIDUALS.get(1), preview.pos(), "Preview must match the next ready round, not a cold refill duplicate");
@@ -101,6 +122,7 @@ class PrintReadyResidualFastPathTest {
             assertNull(f.handler.nextIterationPreview());
         } finally {
             Configs.Highlight.ENABLED.setBooleanValue(oldHighlights);
+            Configs.Highlight.NEXT_ENABLED.setBooleanValue(oldPreview);
             Configs.Core.WORK_SWITCH.setBooleanValue(oldWork);
             Configs.Core.WORK_MODE_TYPE.setOptionListValue(oldMode);
             Configs.Core.WORK_MODE.setOptionListValue(oldWorkingMode);
@@ -247,8 +269,202 @@ class PrintReadyResidualFastPathTest {
         }
     }
 
+    @Test void unsupportedWaterloggedPrefixStillPlacesEverySlabBody() throws Exception {
+        int oldWork = Configs.Core.WORK_PER_TICK.getIntegerValue();
+        boolean oldIce = Configs.Print.PRINT_ICE_FOR_WATER.getBooleanValue();
+        boolean oldSkip = Configs.Print.SKIP_WATERLOGGED_BLOCK.getBooleanValue();
+        try (var f = new FastPathFixture(8, new PrinterBox(0, 0, 0, 7, 0, 0))) {
+            Configs.Core.WORK_PER_TICK.setIntegerValue(256);
+            Configs.Print.PRINT_ICE_FOR_WATER.setBooleanValue(true);
+            Configs.Print.SKIP_WATERLOGGED_BLOCK.setBooleanValue(false);
+            f.installWaterPlayer();
+            f.client.player.getInventory().setItem(0, new ItemStack(Items.OAK_SLAB, 64));
+            f.client.player.getInventory().setItem(1, new ItemStack(Items.ICE, 64));
+            @SuppressWarnings("unchecked")
+            var chunks = (Map<Long, ChunkSchematic>) field(f.scanFixture, f.scanFixture.getClass(), "chunks");
+            var section = chunks.get(0L).getSections()[4];
+            BlockState drySlab = Blocks.OAK_SLAB.defaultBlockState();
+            BlockState wetSlab = drySlab.setValue(BlockStateProperties.WATERLOGGED, true);
+            for (int x = 0; x < 8; x++) section.setBlockState(x, 0, 0, x < 7 ? wetSlab : drySlab);
+            WorldSchematic schematic = (WorldSchematic) field(f.scanFixture, f.scanFixture.getClass(), "schematic");
+            assertEquals(wetSlab, schematic.getBlockState(BlockPos.ZERO));
+            assertEquals(drySlab, schematic.getBlockState(new BlockPos(7, 0, 0)));
+            @SuppressWarnings("unchecked")
+            var blocks = (Map<BlockPos, BlockState>) field(f.client.level, f.client.level.getClass(), "world");
+            // Discover the mixed workset through the real cold source, without seeded ready targets.
+            f.targets.invalidateCandidates();
+            var workflows = (PrintWorkflowScheduler) get(f.handler, PrintHandler.class, "printTasks");
+            for (long now = 10; now < 42 && f.dispatch.hits.size() < 8; now++) {
+                f.scanTick.invoke(f.scanFixture, now);
+                f.tick(now);
+                f.handler.prepareIteration();
+                int sentBefore = f.dispatch.hits.size();
+                f.handler.runIteration(f.scope);
+                assertTrue(f.dispatch.hits.size() - sentBefore <= 1, "The real one-action-per-tick limit stays intact");
+                for (int index = sentBefore; index < f.dispatch.hits.size(); index++) {
+                    assertEquals(Items.OAK_SLAB, f.client.player.getMainHandItem().getItem(),
+                            "Waiting for water support must place the slab body through the ordinary guide and executor");
+                    BlockPos placed = f.dispatch.hits.get(index).getBlockPos();
+                    blocks.put(placed, drySlab);
+                    f.runtime.hudStats().confirmBlockUpdate(placed, drySlab);
+                }
+            }
+
+            assertEquals(List.of(BlockPos.ZERO, new BlockPos(1, 0, 0), new BlockPos(2, 0, 0), new BlockPos(3, 0, 0),
+                            new BlockPos(4, 0, 0), new BlockPos(5, 0, 0), new BlockPos(6, 0, 0), new BlockPos(7, 0, 0)),
+                    f.dispatch.hits.stream().map(BlockHitResult::getBlockPos).toList(),
+                    "All seven unsupported waterlogged bodies and the following dry slab must send ordinary USE");
+            assertEquals(0, workflows.pendingTaskCount(), "Manual water must not remain as pending workflow work");
+            assertFalse(workflows.hasActiveWorkflow());
+            for (int x = 0; x < 8; x++) {
+                assertEquals(drySlab, f.client.level.getBlockState(new BlockPos(x, 0, 0)));
+                assertTrue(f.client.level.getBlockState(new BlockPos(x, -1, 0)).isAir());
+            }
+            assertEquals(8, f.transport.packets.stream().filter(ServerboundUseItemOnPacket.class::isInstance).count());
+            assertTrue(f.transport.packets.stream().noneMatch(ServerboundPlayerActionPacket.class::isInstance),
+                    "Placing the dry bodies while water support is absent must not send any mining action");
+        } finally {
+            Configs.Core.WORK_PER_TICK.setIntegerValue(oldWork);
+            Configs.Print.PRINT_ICE_FOR_WATER.setBooleanValue(oldIce);
+            Configs.Print.SKIP_WATERLOGGED_BLOCK.setBooleanValue(oldSkip);
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void waterWithoutClickableFaceYieldsUntilANeighbourBecomesClickable(boolean nextNeedsIce) throws Exception {
+        boolean oldIce = Configs.Print.PRINT_ICE_FOR_WATER.getBooleanValue();
+        boolean oldSkip = Configs.Print.SKIP_WATERLOGGED_BLOCK.getBooleanValue();
+        BlockPos first = BlockPos.ZERO, next = first.east(3);
+        try (var f = new FastPathFixture(8, new PrinterBox(first, next))) {
+            Configs.Print.PRINT_ICE_FOR_WATER.setBooleanValue(true);
+            Configs.Print.SKIP_WATERLOGGED_BLOCK.setBooleanValue(false);
+            f.installWaterPlayer();
+            f.client.player.getInventory().setItem(0, new ItemStack(nextNeedsIce ? Items.ICE : Items.OAK_SLAB, 64));
+            @SuppressWarnings("unchecked")
+            var chunks = (Map<Long, ChunkSchematic>) field(f.scanFixture, f.scanFixture.getClass(), "chunks");
+            var section = chunks.get(0L).getSections()[4];
+            var dry = Blocks.OAK_SLAB.defaultBlockState();
+            var wet = dry.setValue(BlockStateProperties.WATERLOGGED, true);
+            section.setBlockState(0, 0, 0, wet);
+            section.setBlockState(3, 0, 0, nextNeedsIce ? wet : dry);
+            @SuppressWarnings("unchecked")
+            var blocks = (Map<BlockPos, BlockState>) field(f.client.level, f.client.level.getClass(), "world");
+            // Water underneath permits breaking ice into a source but offers no face for placing the ice.
+            for (Direction side : Direction.values()) blocks.put(first.relative(side), Blocks.AIR.defaultBlockState());
+            blocks.put(first, Blocks.WATER.defaultBlockState().setValue(BlockStateProperties.LEVEL, 1));
+            blocks.put(first.below(), Blocks.WATER.defaultBlockState());
+            blocks.put(next, Blocks.AIR.defaultBlockState());
+            blocks.put(next.below(), Blocks.STONE.defaultBlockState());
+            WorldSchematic schematic = SchematicWorldHandler.getSchematicWorld();
+            var tasks = (PrintWorkflowScheduler) get(f.handler, PrintHandler.class, "printTasks");
+            f.scanTick.invoke(f.scanFixture, 10L);
+            f.tick(10L);
+            f.handler.prepareIteration();
+            f.targets.invalidateCandidates();
+            var head = new SchematicBlockContext(f.client, f.client.level, schematic, first);
+            var ice = tasks.buildAction(head);
+            assertTrue(ice.hasAction());
+            assertNull(ice.action().getValidSide(f.client.level, first));
+            tasks.onActionDeferred(head);
+            if (nextNeedsIce) {
+                var tail = new SchematicBlockContext(f.client, f.client.level, schematic, next);
+                assertTrue(tasks.buildAction(tail).hasAction());
+                tasks.onActionDeferred(tail);
+            } else {
+                f.targets.deferUntil(next, 0);
+            }
+            f.scanTick.invoke(f.scanFixture, 11L);
+            f.tick(11L);
+            f.handler.prepareIteration();
+            f.handler.runIteration(f.scope);
+            assertEquals(List.of(nextNeedsIce ? next.below() : next),
+                    f.dispatch.hits.stream().map(BlockHitResult::getBlockPos).toList());
+
+            BlockPos support = first.west();
+            blocks.put(support, Blocks.STONE.defaultBlockState());
+            f.client.player.getInventory().setItem(0, new ItemStack(Items.ICE, 64));
+            f.runtime.events().publish(new me.aleksilassila.litematica.printer.core.runtime.RuntimeEvent.BlockUpdated(
+                    support.getX(), support.getY(), support.getZ()));
+            f.scanTick.invoke(f.scanFixture, 12L);
+            f.tick(12L);
+            f.handler.prepareIteration();
+            f.handler.runIteration(f.scope);
+            assertEquals(2, f.dispatch.hits.size());
+            assertEquals(support, f.dispatch.hits.getLast().getBlockPos());
+        } finally {
+            Configs.Print.PRINT_ICE_FOR_WATER.setBooleanValue(oldIce);
+            Configs.Print.SKIP_WATERLOGGED_BLOCK.setBooleanValue(oldSkip);
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void occupiedWaterCellYieldsToNeighbourAndRetriesWhenThePlacementShapeIsClear(boolean finalStair) throws Exception {
+        boolean oldIce = Configs.Print.PRINT_ICE_FOR_WATER.getBooleanValue();
+        boolean oldSkip = Configs.Print.SKIP_WATERLOGGED_BLOCK.getBooleanValue();
+        var water = BuiltInRegistries.FLUID.wrapAsHolder(net.minecraft.world.level.material.Fluids.WATER);
+        var originalTags = water.tags().toList();
+        var first = BlockPos.ZERO;
+        var next = first.east(3);
+        try (var f = new FastPathFixture(8, new PrinterBox(first, next))) {
+            WaterSupportRegressionTest.WaterFixture.bindTags(water, List.of(net.minecraft.tags.FluidTags.WATER));
+            Configs.Print.PRINT_ICE_FOR_WATER.setBooleanValue(true);
+            Configs.Print.SKIP_WATERLOGGED_BLOCK.setBooleanValue(false);
+            f.installWaterPlayer();
+            var wet = Blocks.QUARTZ_STAIRS.defaultBlockState().setValue(BlockStateProperties.WATERLOGGED, true)
+                    .setValue(BlockStateProperties.HORIZONTAL_FACING, Direction.NORTH);
+            var item = finalStair ? Items.QUARTZ_STAIRS : Items.ICE;
+            f.client.player.getInventory().setItem(0, new ItemStack(item, 8));
+            @SuppressWarnings("unchecked")
+            var chunks = (Map<Long, ChunkSchematic>) field(f.scanFixture, f.scanFixture.getClass(), "chunks");
+            var section = chunks.get(0L).getSections()[4];
+            section.setBlockState(0, 0, 0, wet);
+            section.setBlockState(3, 0, 0, wet);
+            var world = f.client.level;
+            @SuppressWarnings("unchecked")
+            var blocks = (Map<BlockPos, BlockState>) field(world, world.getClass(), "world");
+            var current = Blocks.WATER.defaultBlockState().setValue(BlockStateProperties.LEVEL, finalStair ? 0 : 1);
+            for (var pos : List.of(first, next)) {
+                blocks.put(pos, current);
+                blocks.put(pos.below(), Blocks.STONE.defaultBlockState());
+            }
+            var body = f.allocate(net.minecraft.world.entity.decoration.ArmorStand.class);
+            body.blocksBuilding = true;
+            body.setBoundingBox(new net.minecraft.world.phys.AABB(.2, .1, .65, .8, .9, .95));
+            set(world, world.getClass(), "occupant", body);
+            var tasks = (PrintWorkflowScheduler) get(f.handler, PrintHandler.class, "printTasks");
+            for (var pos : List.of(first, next)) {
+                var ctx = new SchematicBlockContext(f.client, world, SchematicWorldHandler.getSchematicWorld(), pos);
+                tasks.buildAction(ctx);
+                tasks.onActionDeferred(ctx);
+            }
+            f.scanTick.invoke(f.scanFixture, 11L);
+            f.tick(11L);
+            f.handler.prepareIteration();
+            f.handler.runIteration(f.scope);
+            assertEquals(1, f.dispatch.hits.size());
+            assertEquals(next, f.dispatch.hits.getFirst().getBlockPos().atY(0));
+            assertFalse(f.runtime.hudStats().isPrintPlacementPending(first));
+
+            // North-facing bottom stairs leave the upper south half empty; ice requires the whole cell clear.
+            body.setBoundingBox(finalStair ? new net.minecraft.world.phys.AABB(.2, .65, .65, .8, .95, .95)
+                    : new net.minecraft.world.phys.AABB(5, .1, 0, 5.6, 1.9, .6));
+            f.scanTick.invoke(f.scanFixture, 12L);
+            f.tick(12L);
+            f.handler.prepareIteration();
+            f.handler.runIteration(f.scope);
+            assertEquals(2, f.dispatch.hits.size());
+            assertEquals(first, f.dispatch.hits.getLast().getBlockPos().atY(0));
+            assertTrue(f.runtime.hudStats().isPrintPlacementPending(first));
+        } finally {
+            WaterSupportRegressionTest.WaterFixture.bindTags(water, originalTags);
+            Configs.Print.PRINT_ICE_FOR_WATER.setBooleanValue(oldIce);
+            Configs.Print.SKIP_WATERLOGGED_BLOCK.setBooleanValue(oldSkip);
+        }
+    }
+
     private static final class CachedPrintHandler extends PrintHandler {
         CachedPrintHandler(PrinterRuntime runtime) { super(runtime); }
+        void prepareIteration() { this.updateVariables(TickContext.capture()); this.preprocess(); }
         @Override protected List<PrinterBox> getScanSourceBoxes(PrinterBox box) { return List.of(box); }
         @Override protected boolean canReachIterationPosition(BlockPos pos) { return true; }
         @Override protected boolean isInSelectionRange(BlockPos pos) { return true; }
@@ -397,6 +613,24 @@ class PrintReadyResidualFastPathTest {
             assertEquals(1, transport.packets.stream().filter(ServerboundUseItemOnPacket.class::isInstance).count());
             assertTrue(runtime.hudStats().isPrintPlacementPending(this.residuals.getFirst()),
                     "Actual sent ownership must keep its original confirmation path");
+        }
+
+        void installWaterPlayer() throws Exception {
+            var previous = client.player;
+            var player = allocate(WaterSupportRegressionTest.WaterPlayer.class);
+            player.inventory = previous.getInventory();
+            set(player, Player.class, "inventory", player.inventory);
+            set(player, Player.class, "inventoryMenu", previous.inventoryMenu);
+            set(player, Player.class, "abilities", previous.getAbilities());
+            set(player, LocalPlayer.class, "connection", connection);
+            set(player, Entity.class, "level", client.level);
+            set(player, Entity.class, "position", previous.position());
+            set(player, Entity.class, "blockPosition", BlockPos.ZERO);
+            set(player, Entity.class, "eyeHeight", 1.5F);
+            player.containerMenu = player.inventoryMenu;
+            client.player = player;
+            set(client.level, ClientLevel.class, "environmentAttributes", EnvironmentAttributeSystem.builder()
+                    .addConstantLayer(EnvironmentAttributes.WATER_EVAPORATES, value -> false).build());
         }
 
         int unrelatedReads() {

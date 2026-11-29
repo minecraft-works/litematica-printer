@@ -47,15 +47,119 @@ import static me.aleksilassila.litematica.printer.handler.handlers.bedrock.Bedro
 import static org.junit.jupiter.api.Assertions.*;
 
 /** Runs the water workflow and scheduler against real block states, with only the client boundary replaced. */
-class WaterSupportRegressionTest {
+public class WaterSupportRegressionTest {
     private static final BlockPos POS = new BlockPos(0, 64, 0);
 
-    @BeforeAll static void bootstrapWater() { bootstrap(); }
+    @BeforeAll public static void bootstrapWater() { bootstrap(); }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void naturalSourceGetsOneFluidUpdateBeforeIce(boolean sourceAppears) throws Exception {
+        try (var f = new WaterFixture()) {
+            var source = Blocks.WATER.defaultBlockState();
+            var flow = source.setValue(BlockStateProperties.LEVEL, 1);
+            f.level.blocks.put(POS.north(), source);
+            f.level.blocks.put(POS.east(), source);
+            f.level.blocks.put(POS, flow);
+            assertSame(PrintTaskBuildResult.SKIP, f.build(POS));
+            for (long tick = 1; tick <= 5; tick++) {
+                f.observe(POS, tick, sourceAppears ? source : flow);
+                if (sourceAppears) {
+                    assertSame(PrintTaskBuildResult.PASS, f.build(POS));
+                    return;
+                }
+                assertSame(PrintTaskBuildResult.SKIP, f.build(POS));
+            }
+            for (long tick : new long[]{6, 7, 25}) {
+                f.observe(POS, tick, flow);
+                assertTrue(f.build(POS).hasAction(), "Repeated wakes must not restart the wait for natural water");
+            }
+        }
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"flowBelow", "closedFace", "diagonal"})
+    void waterThatCannotRegenerateStillGetsIceImmediately(String obstruction) throws Exception {
+        try (var f = new WaterFixture()) {
+            var source = Blocks.WATER.defaultBlockState();
+            var flow = source.setValue(BlockStateProperties.LEVEL, 1);
+            f.level.blocks.put(POS, flow);
+            f.level.blocks.put(POS.north(), source);
+            switch (obstruction) {
+                case "flowBelow" -> {
+                    f.level.blocks.put(POS.east(), source);
+                    f.level.blocks.put(POS.below(), flow);
+                }
+                case "closedFace" -> f.level.blocks.put(POS.east(),
+                        Blocks.MANGROVE_ROOTS.defaultBlockState().setValue(BlockStateProperties.WATERLOGGED, true));
+                case "diagonal" -> f.level.blocks.put(POS.north().east(), source);
+            }
+            assertTrue(f.build(POS).hasAction());
+        }
+    }
+
+    @Test void unsupportedWaterloggedTargetPrintsNormallyWithoutKeepingAWaterTask() throws Exception {
+        try (var f = new WaterFixture()) {
+            f.level.blocks.put(POS.below(), Blocks.AIR.defaultBlockState());
+            f.level.blocks.put(POS.east(), Blocks.STONE.defaultBlockState());
+
+            assertSame(PrintTaskBuildResult.PASS, f.build(POS),
+                    "Missing ice-water support must not prevent ordinary placement of the slab itself");
+            var action = new me.aleksilassila.litematica.printer.guide.Guides()
+                    .buildAction(f.context(POS)).orElseThrow();
+            assertNotNull(action.getValidSide(f.level, POS));
+            assertNull(f.workflows.createActionHandle(f.context(POS), action),
+                    "Placing the dry body is ordinary placement, not a completed water stage");
+            assertFalse(f.workflows.hasActiveWorkflow(), "Impossible ice placement must not leave a pending water task");
+
+            f.level.blocks.put(POS, Blocks.OAK_SLAB.defaultBlockState());
+            for (long tick : new long[]{1, 20, 100}) {
+                f.now = tick;
+                f.workflows.tick(f.level, f.schematic);
+                assertSame(PrintTaskBuildResult.PASS, f.build(POS));
+                assertFalse(f.workflows.isActiveTaskPos(POS));
+                assertFalse(f.workflows.hasReadyWorkflow());
+                assertTrue(f.mining.requests.isEmpty(), "Do not repeatedly dismantle a body that cannot be filled yet");
+            }
+
+            f.workflows.resetWorkflows();
+            f.workflows.retainWithin(List.of(new me.aleksilassila.litematica.printer.printer.PrinterBox(
+                    100, 64, 100, 110, 64, 110)));
+            f.level.blocks.put(POS.below(), Blocks.STONE.defaultBlockState());
+            f.workflows.wake(POS.below());
+            f.workflows.tick(f.level, f.schematic);
+            assertSame(PrintTaskBuildResult.PASS, f.build(POS));
+            assertTrue(f.mining.requests.isEmpty(),
+                    "Later support must not restart automatic water or dismantle the player's dry block");
+        }
+    }
+
+    @Test void changingTheRequiredTargetAllowsAutomaticWaterAgain() throws Exception {
+        try (var f = new WaterFixture()) {
+            f.level.blocks.put(POS.below(), Blocks.AIR.defaultBlockState());
+            assertSame(PrintTaskBuildResult.PASS, f.build(POS));
+
+            f.schematic.states.put(POS, Blocks.WATER.defaultBlockState());
+            f.level.blocks.put(POS.below(), Blocks.STONE.defaultBlockState());
+            assertIceAction(f.build(POS));
+        }
+    }
+
+    @Test void aNewSchematicDoesNotInheritTheManualWaterDecision() throws Exception {
+        try (var f = new WaterFixture()) {
+            f.level.blocks.put(POS.below(), Blocks.AIR.defaultBlockState());
+            assertSame(PrintTaskBuildResult.PASS, f.build(POS));
+
+            var replacement = f.allocate(Schematic.class);
+            replacement.states = new HashMap<>(f.schematic.states);
+            f.level.blocks.put(POS.below(), Blocks.STONE.defaultBlockState());
+            assertIceAction(f.workflows.buildAction(new SchematicBlockContext(f.client, f.level, replacement, POS)));
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(strings = {"scaffolding", "waterlogged_scaffolding", "air"})
-    void unsupportedTargetNeverQueuesIceAndWaitsOutsideReadyQueue(String support) throws Exception {
+    void unsupportedWaterIsSkippedWithoutKeepingATask(String support) throws Exception {
         try (var f = new WaterFixture()) {
+            f.schematic.states.put(POS, Blocks.WATER.defaultBlockState());
             f.level.blocks.put(POS.below(), switch (support) {
                 case "scaffolding" -> Blocks.SCAFFOLDING.defaultBlockState();
                 case "waterlogged_scaffolding" -> Blocks.SCAFFOLDING.defaultBlockState()
@@ -67,7 +171,7 @@ class WaterSupportRegressionTest {
                 f.now = tick;
                 assertSame(PrintTaskBuildResult.SKIP, f.build(POS));
                 f.workflows.tick(f.level, f.schematic);
-                assertTrue(f.workflows.isActiveTaskPos(POS));
+                assertFalse(f.workflows.isActiveTaskPos(POS));
                 assertFalse(f.workflows.hasReadyWorkflow(), "An unsupported target must not monopolize ready work");
             }
             assertTrue(f.mining.requests.isEmpty());
@@ -93,25 +197,26 @@ class WaterSupportRegressionTest {
         }
     }
 
-    @Test void dryFinalBlockIsPreservedUntilIceCanLeaveWater() throws Exception {
+    @Test void dryFinalBlockWithoutSupportIsLeftForManualWater() throws Exception {
         try (var f = new WaterFixture()) {
             f.level.blocks.put(POS, Blocks.OAK_SLAB.defaultBlockState());
             f.level.blocks.put(POS.below(), Blocks.SCAFFOLDING.defaultBlockState());
 
-            assertSame(PrintTaskBuildResult.SKIP, f.build(POS));
+            assertSame(PrintTaskBuildResult.PASS, f.build(POS));
 
             assertTrue(f.mining.requests.isEmpty(), "Do not destroy the final block to begin an impossible workflow");
             assertFalse(f.workflows.hasReadyWorkflow());
             f.level.blocks.put(POS.below(), Blocks.STONE.defaultBlockState());
             f.workflows.wake(POS.below());
             f.workflows.tick(f.level, f.schematic);
-            f.build(POS);
-            assertEquals(List.of(POS), f.mining.requests);
+            assertSame(PrintTaskBuildResult.PASS, f.build(POS));
+            assertTrue(f.mining.requests.isEmpty());
         }
     }
 
     @Test void evaporatingEnvironmentDoesNotConsumeIceOnSolidSupport() throws Exception {
         try (var f = new WaterFixture()) {
+            f.schematic.states.put(POS, Blocks.WATER.defaultBlockState());
             f.environment(true);
 
             assertSame(PrintTaskBuildResult.SKIP, f.build(POS));
@@ -120,38 +225,38 @@ class WaterSupportRegressionTest {
         }
     }
 
-    @Test void supportUpdateWakesOnlyTheAffectedWaitingTarget() throws Exception {
+    @Test void supportUpdateDoesNotReopenManualWaterTargets() throws Exception {
         try (var f = new WaterFixture()) {
             BlockPos other = POS.east(5);
             f.schematic.states.put(other, f.required);
             f.level.blocks.put(POS.below(), Blocks.SCAFFOLDING.defaultBlockState());
             f.level.blocks.put(other.below(), Blocks.SCAFFOLDING.defaultBlockState());
-            assertSame(PrintTaskBuildResult.SKIP, f.build(POS));
-            assertSame(PrintTaskBuildResult.SKIP, f.build(other));
+            assertSame(PrintTaskBuildResult.PASS, f.build(POS));
+            assertSame(PrintTaskBuildResult.PASS, f.build(other));
             f.workflows.tick(f.level, f.schematic);
 
             f.level.blocks.put(POS.below(), Blocks.STONE.defaultBlockState());
             f.workflows.wake(POS.below());
             f.workflows.tick(f.level, f.schematic);
 
-            assertEquals(List.of(POS), f.workflows.readyTargetPositions());
-            assertTrue(f.workflows.isActiveTaskPos(other));
-            assertIceAction(f.build(POS));
+            assertTrue(f.workflows.readyTargetPositions().isEmpty());
+            assertFalse(f.workflows.hasActiveWorkflow());
+            assertSame(PrintTaskBuildResult.PASS, f.build(POS));
         }
     }
 
-    @Test void supportIsRecheckedWithoutReceivingANeighbourPacket() throws Exception {
+    @Test void fallbackPollingDoesNotReopenManualWaterTargets() throws Exception {
         try (var f = new WaterFixture()) {
             f.level.blocks.put(POS.below(), Blocks.AIR.defaultBlockState());
-            assertSame(PrintTaskBuildResult.SKIP, f.build(POS));
+            assertSame(PrintTaskBuildResult.PASS, f.build(POS));
             assertFalse(f.workflows.hasReadyWorkflow());
 
             f.level.blocks.put(POS.below(), Blocks.STONE.defaultBlockState());
             f.now = 5;
             f.workflows.tick(f.level, f.schematic);
 
-            assertEquals(List.of(POS), f.workflows.readyTargetPositions());
-            assertIceAction(f.build(POS));
+            assertTrue(f.workflows.readyTargetPositions().isEmpty());
+            assertSame(PrintTaskBuildResult.PASS, f.build(POS));
         }
     }
 
@@ -160,6 +265,7 @@ class WaterSupportRegressionTest {
             var placed = f.build(POS);
             assertIceAction(placed);
             f.workflows.onActionQueued(placed.actionHandle(), f.context(POS), placed.action());
+            placed.actionHandle().onSuccess(f.context(POS), placed.action());
             f.level.blocks.put(POS, Blocks.ICE.defaultBlockState());
             f.level.blocks.put(POS.below(), Blocks.SCAFFOLDING.defaultBlockState());
             f.workflows.wake(POS);
@@ -214,16 +320,14 @@ class WaterSupportRegressionTest {
     //#if MC >= 260300
     //$$ @Test void supportRuleFollowsTheIceMeltingTag() throws Exception {
     //$$     try (var f = new WaterFixture()) {
+    //$$         f.schematic.states.put(POS, Blocks.WATER.defaultBlockState());
     //$$         f.bindTags(f.stone, List.of());
     //$$         assertSame(PrintTaskBuildResult.SKIP, f.build(POS));
     //$$         assertFalse(f.workflows.hasReadyWorkflow());
     //$$
+    //$$         f.workflows.clear(); // Evaluate a fresh target independently of the manual-water decision above.
     //$$         f.bindTags(f.scaffolding, List.of(BlockTags.ICE_MELTS_WHEN_DESTROYED_ABOVE));
     //$$         f.level.blocks.put(POS.below(), Blocks.SCAFFOLDING.defaultBlockState());
-    //$$         f.workflows.wake(POS.below());
-    //$$         f.workflows.tick(f.level, f.schematic);
-    //$$
-    //$$         assertEquals(List.of(POS), f.workflows.readyTargetPositions());
     //$$         assertIceAction(f.build(POS));
     //$$     }
     //$$ }
@@ -242,6 +346,7 @@ class WaterSupportRegressionTest {
     }
 
     static class WaterPlayer extends TestPlayer {
+        @Override public double blockInteractionRange() { return 4.5D; }
         @Override public float getDestroySpeed(BlockState state) { return 1.0F; }
         @Override public boolean hasCorrectToolForDrops(BlockState state) { return true; }
         @Override public boolean blockActionRestricted(Level level, BlockPos pos, GameType mode) { return false; }
@@ -256,7 +361,7 @@ class WaterSupportRegressionTest {
         }
     }
 
-    static class WaterFixture extends Fixture {
+    public static class WaterFixture extends Fixture {
         final boolean oldIce = Configs.Print.PRINT_ICE_FOR_WATER.getBooleanValue();
         final boolean oldSkip = Configs.Print.SKIP_WATERLOGGED_BLOCK.getBooleanValue();
         final Holder<Fluid> water = BuiltInRegistries.FLUID.wrapAsHolder(Fluids.WATER);
@@ -271,9 +376,9 @@ class WaterSupportRegressionTest {
         final WaterGameMode mining;
         final BlockState required = Blocks.OAK_SLAB.defaultBlockState().setValue(BlockStateProperties.WATERLOGGED, true);
         long now;
-        final PrintWorkflowScheduler workflows = new PrintWorkflowScheduler(() -> now, block -> null);
+        public final PrintWorkflowScheduler workflows = new PrintWorkflowScheduler(() -> now, block -> null);
 
-        WaterFixture() throws Exception {
+        public WaterFixture() throws Exception {
             Configs.Print.PRINT_ICE_FOR_WATER.setBooleanValue(true);
             Configs.Print.SKIP_WATERLOGGED_BLOCK.setBooleanValue(false);
             bindTags(water, List.of(FluidTags.WATER));
@@ -303,9 +408,17 @@ class WaterSupportRegressionTest {
             set(level, ClientLevel.class, "environmentAttributes", EnvironmentAttributeSystem.builder()
                     .addConstantLayer(EnvironmentAttributes.WATER_EVAPORATES, value -> evaporates).build());
         }
-        SchematicBlockContext context(BlockPos pos) { return new SchematicBlockContext(client, level, schematic, pos); }
-        PrintTaskBuildResult build(BlockPos pos) { return workflows.buildAction(context(pos)); }
-        <T> void bindTags(Holder<T> holder, Collection<TagKey<T>> tags) throws Exception {
+        public SchematicBlockContext context(BlockPos pos) { return new SchematicBlockContext(client, level, schematic, pos); }
+        public PrintTaskBuildResult build(BlockPos pos) { return workflows.buildAction(context(pos)); }
+        public void setSchematicTarget(BlockPos pos, BlockState state) { schematic.states.put(pos, state); }
+        public void setCurrentState(BlockPos pos, BlockState state) { level.blocks.put(pos, state); }
+        public void observe(BlockPos pos, long tick, BlockState state) {
+            now = tick;
+            setCurrentState(pos, state);
+            workflows.wake(pos);
+            workflows.tick(level, schematic);
+        }
+        static <T> void bindTags(Holder<T> holder, Collection<TagKey<T>> tags) throws Exception {
             var method = Holder.Reference.class.getDeclaredMethod("bindTags", Collection.class);
             method.setAccessible(true);
             method.invoke(holder, tags);

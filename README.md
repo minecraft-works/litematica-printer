@@ -21,8 +21,9 @@ This repository is an independently maintained continuation of earlier Litematic
 
 ## Supported Minecraft versions
 
-`master` maintains Minecraft 26.1 and later. The current build targets are:
+The `master` branch supports the following Minecraft versions.
 
+- 1.21.11
 - 26.1.x
 - 26.2
 - 26.3
@@ -71,9 +72,9 @@ Dependency versions must match the Minecraft version being launched.
 
 ### Inventory integrations
 
-- Container sync: bind **Sync Containers**, enable the master work switch, select an empty main-hand slot and point at a template chest, barrel, shulker box, hopper, dispenser, dropper or crafter. Containers of the same type and capacity in the Litematica area selection are filled slot by slot; double chests count as one container. Move within normal interaction range of each target.
+- Bind **Sync Containers**, select an empty main-hand slot, point at a template chest, barrel, shulker box, hopper, dispenser, dropper or crafter, then press the hotkey. Container sync runs independently of the master work switch. It fills the template slots in batches in the background, keeping the world view open. It processes containers of the same type and capacity within the Litematica area selection. Double chests count as one container. Move within normal interaction range of each target.
 - Crafters synchronize items only, preserving each target's disabled slots. A template item that conflicts with a disabled target slot pauses the task. The recipe result preview is excluded.
-- Materials come from your inventory; surplus returns there. Missing items or storage space pauses the task; press the hotkey to retry after resolving it. Pressing the hotkey while running or disabling the master switch cancels after the current transfer settles. Main hand, armor, offhand and protected hotbar slots are excluded. Remote retrieval integrations are not required.
+- Materials come from your inventory and surplus returns there. Missing items or storage space pauses the task. Press the hotkey to retry after resolving it. Press it while running to cancel once the current transfer settles. Main hand, armor, offhand and protected hotbar slots are excluded. Remote retrieval integrations are not required.
 - If the server forcibly closes a container during transfer, synchronization waits for a full inventory confirmation before pausing. The server handles the carried stack; vanilla may drop items that cannot fit in your inventory.
 
 - Quick Shulker material retrieval and ordered return.
@@ -140,7 +141,7 @@ If a vanilla block is placed incorrectly even at a conservative work interval, s
 
 ## Building
 
-JDK 25 is required. Build all three supported Minecraft targets and the Wrapper with:
+JDK 25 is required. Build all supported Minecraft targets and the Wrapper with:
 
 ```bash
 ./gradlew :fabricWrapper:build
@@ -153,9 +154,9 @@ Build outputs:
 
 The first build downloads Minecraft and mod dependencies and may require a working connection to their Maven repositories.
 
-Push builds on `master` compile and package all three supported versions, but run tests only for the main development version in `versions/mainProject` (currently `26.1`). Pull requests keep the full test matrix. Manual runs of the `build` workflow default to `full`, with `main` also available. The local build command above still runs all checks. Runs of the `build` workflow upload a `gradle-profile` artifact with task timings; compare it with the Actions step timings to distinguish cache restoration from compilation and tests.
+Push builds on `master` compile and package all supported versions, but run tests only for the main development version in `versions/mainProject` (currently `26.1`). Pull requests keep the full test matrix. Manual runs of the `build` workflow default to `full`, with `main` also available. The local build command above still runs all checks. Runs of the `build` workflow upload a `gradle-profile` artifact with task timings; compare it with the Actions step timings to distinguish cache restoration from compilation and tests.
 
-For a Beta release, run the `release` workflow from `master` and provide `target_release_tag`. It builds the complete Wrapper with all checks, uploads the Wrapper and all three standalone JARs to the specified GitHub Release, and publishes the Wrapper to Modrinth. There is no separate legacy version set on `master`.
+For a Beta release, run the `release` workflow from `master` and provide `target_release_tag`. It builds the complete Wrapper with all checks, uploads the Wrapper and all four standalone JARs to the specified GitHub Release, and publishes the Wrapper to Modrinth. There is no separate legacy version set on `master`.
 
 ## Acknowledgements
 

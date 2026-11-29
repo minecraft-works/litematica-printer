@@ -21,8 +21,9 @@ Litematica Printer — Hana 是一个客户端 Fabric 模组，为 Litematica �
 
 ## 支持的 Minecraft 版本
 
-`master` 只维护 Minecraft 26.1 及以上版本，目前构建以下三个目标：
+`master` 分支支持以下 Minecraft 版本。
 
+- 1.21.11
 - 26.1.x
 - 26.2
 - 26.3
@@ -71,9 +72,9 @@ Litematica Printer — Hana 是一个客户端 Fabric 模组，为 Litematica �
 
 ### 物品联动
 
-- 容器同步：在热键设置中绑定“同步容器”，开启工作总开关，主手选空槽，指向模板箱子、木桶、潜影盒、漏斗、发射器、投掷器或合成器启动。按槽位同步 Litematica 区域选区内同类型、同容量的其他容器，双箱按一个整体处理。需要走到目标容器的正常交互范围内。
+- 在热键设置中绑定“同步容器”，主手选空槽，指向模板箱子、木桶、潜影盒、漏斗、发射器、投掷器或合成器后按下热键。容器同步独立于工作总开关，在后台分批按模板槽位整理 Litematica 区域选区内同类型、同容量的其他容器，双箱按一个整体处理。需要走到目标容器的正常交互范围内。
 - 合成器只同步物品，保留各目标的禁用槽位；模板要求向禁用格放物品时暂停，不计入合成结果预览格。
-- 同步使用背包材料，多余物品回收到背包；缺料或空间不足时暂停，处理后按热键重试。运行时按热键或关闭工作总开关会停止新任务，并等待当前搬运安全收尾。主手、护甲、副手及受保护的快捷栏不参与搬运，不依赖远程取物联动。
+- 同步使用背包材料，多余物品回收到背包。缺料或空间不足时暂停，处理后按热键重试。运行时再按一次热键可取消，当前搬运会先安全收尾。主手、护甲、副手及受保护的快捷栏不参与搬运，不依赖远程取物联动。
 - 搬运中被服务器强制关箱时，会等待完整库存确认后暂停。鼠标物品由服务器处理，背包放不下时原版可能产生掉落物。
 
 - Quick Shulker 自动取料与有序存回。
@@ -144,7 +145,7 @@ Litematica Printer — Hana 是一个客户端 Fabric 模组，为 Litematica �
 
 ## 编译
 
-构建需要 JDK 25。以下命令会构建全部三个 Minecraft 目标和多版本 Wrapper：
+构建需要 JDK 25。以下命令会构建全部 Minecraft 目标和多版本 Wrapper：
 
 ```bash
 ./gradlew :fabricWrapper:build
@@ -157,9 +158,9 @@ Litematica Printer — Hana 是一个客户端 Fabric 模组，为 Litematica �
 
 首次构建会下载 Minecraft 和模组依赖，需要能够正常访问对应 Maven 仓库。在中国大陆网络环境下，如果下载失败，请检查网络或代理配置。
 
-日常 push 到 `master` 的 Actions 会编译并打包全部三个支持版本，只运行 `versions/mainProject` 指定的主开发版本测试（当前为 `26.1`）；PR 保留全版本测试。手动运行 `build` 工作流默认选择 `full`，也可选择 `main`。上述本地构建命令仍执行完整验证。`build` 工作流的 `gradle-profile` 产物记录各任务耗时，结合 Actions 步骤耗时可区分缓存恢复与编译、测试开销。
+日常 push 到 `master` 的 Actions 会编译并打包全部支持版本，只运行 `versions/mainProject` 指定的主开发版本测试（当前为 `26.1`）；PR 保留全版本测试。手动运行 `build` 工作流默认选择 `full`，也可选择 `main`。上述本地构建命令仍执行完整验证。`build` 工作流的 `gradle-profile` 产物记录各任务耗时，结合 Actions 步骤耗时可区分缓存恢复与编译、测试开销。
 
-发布 Beta 时，从 `master` 运行 `release` 工作流并填写 `target_release_tag`。工作流会执行完整验证，构建 Wrapper，将 Wrapper 和三个独立版本 JAR 上传到指定的 GitHub Release，并将 Wrapper 发布到 Modrinth。`master` 不再提供单独的旧版本发布集合。
+发布 Beta 时，从 `master` 运行 `release` 工作流并填写 `target_release_tag`。工作流会执行完整验证，构建 Wrapper，将 Wrapper 和四个独立版本 JAR 上传到指定的 GitHub Release，并将 Wrapper 发布到 Modrinth。`master` 不再提供单独的旧版本发布集合。
 
 ## 感谢
 

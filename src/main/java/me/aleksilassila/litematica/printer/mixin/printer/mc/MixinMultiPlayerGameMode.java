@@ -54,7 +54,11 @@ public abstract class MixinMultiPlayerGameMode implements MultiPlayerGameModeExt
         return this.litematica_printer$mining;
     }
 
+    //#if MC >= 260100
     @Inject(method = "handleContainerInput", at = @At("HEAD"), cancellable = true)
+    //#else
+    //$$ @Inject(method = "handleInventoryMouseClick", at = @At("HEAD"), cancellable = true)
+    //#endif
     private void printer$guardContainerSyncInput(CallbackInfo ci) {
         if (RuntimeAccess.get().containerSync().guardManualInput()
                 || RuntimeAccess.get().chestTrackerAdapter().guardManualInput()) ci.cancel();
@@ -71,6 +75,9 @@ public abstract class MixinMultiPlayerGameMode implements MultiPlayerGameModeExt
     }
     @Override public void litematica_printer$confirmServerBlockUpdate(BlockPos pos) {
         this.litematica_printer$controller().confirmServerBlockUpdate(pos);
+    }
+    @Override public void litematica_printer$confirmServerBlockUpdate(BlockPos pos, boolean confirmedAir) {
+        this.litematica_printer$controller().confirmServerBlockUpdate(pos, confirmedAir);
     }
     @Override public BlockBreakResult litematica_printer$continueDestroyBlockForMine(
             BlockPos pos, Direction direction, boolean allowToolSwitch) {
