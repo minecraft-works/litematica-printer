@@ -27,6 +27,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.*;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import me.aleksilassila.litematica.printer.core.runtime.RuntimeComponent;
 import me.aleksilassila.litematica.printer.core.runtime.RuntimeEvent;
 import me.aleksilassila.litematica.printer.runtime.RuntimeAccess;
@@ -40,8 +41,14 @@ public final class InteractionUtils implements RuntimeComponent {
 
     private final BreakQueueState breakState = new BreakQueueState();
     private final Map<BlockPos, GuardedBreak> guardedBreaks = new HashMap<>();
+    private final Consumer<BlockPos> onBreakQueued;
 
     public InteractionUtils() {
+        this(pos -> {});
+    }
+
+    public InteractionUtils(Consumer<BlockPos> onBreakQueued) {
+        this.onBreakQueued = onBreakQueued;
     }
 
     public static InteractionUtils getRuntime() {
@@ -86,13 +93,14 @@ public final class InteractionUtils implements RuntimeComponent {
     }
 
     public void add(BlockPos pos) {
-        this.breakState.add(pos);
+        if (this.breakState.add(pos)) this.onBreakQueued.accept(pos);
     }
 
     /** Optional request validation and execution observation; ordinary queued breaks are unchanged. */
     public boolean add(BlockPos pos, BooleanSupplier stillNeeded, Runnable onStarted) {
         if (!this.breakState.add(pos)) return false;
         this.guardedBreaks.put(pos.immutable(), new GuardedBreak(stillNeeded, onStarted));
+        this.onBreakQueued.accept(pos);
         return true;
     }
 
@@ -162,6 +170,9 @@ public final class InteractionUtils implements RuntimeComponent {
                 }
                 BlockBreakResult result = continueDestroyBlock(pos, Direction.DOWN);
                 this.observeBreakResult(pos, result);
+                if (result == BlockBreakResult.BLOCKED) {
+                    break;
+                }
                 if (result == BlockBreakResult.IN_PROGRESS) {
                     this.breakState.activePos(pos);
                     break;
@@ -180,9 +191,14 @@ public final class InteractionUtils implements RuntimeComponent {
                 this.breakState.clearActive();
                 return;
             }
-            // 检查当前目标是否仍可破坏（如冰挖掘后生成水/流体，流体不可破坏）
-            if (!canBreakBlock(activePos)) {
+            // 检查当前目标是否仍可破坏（如冰挖掘后生成水/流体，流体不可破坏），以及是否仍在交互范围与限制内
+            if (!canBreakBlock(activePos) || !ConfigUtils.canInteracted(activePos)
+                    || !breakRestriction(level.getBlockState(activePos))) {
                 this.guardedBreaks.remove(activePos);
+                if (client.gameMode instanceof MiningInteractionPort port
+                        && port.isDestroying() && activePos.equals(port.destroyPos())) {
+                    client.gameMode.stopDestroyBlock();
+                }
                 this.breakState.clearActive();
                 onTick();
                 return;
@@ -255,6 +271,7 @@ public final class InteractionUtils implements RuntimeComponent {
 
     public void markRecentlyBroken(BlockPos pos) {
         this.breakState.markRecentlyBroken(pos);
+        if (pos != null) this.onBreakQueued.accept(pos);
     }
 
     public void markPendingBroken(BlockPos pos, int timeoutTicks) {

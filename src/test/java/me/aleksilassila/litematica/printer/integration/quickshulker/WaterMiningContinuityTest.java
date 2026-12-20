@@ -3,13 +3,18 @@ package me.aleksilassila.litematica.printer.integration.quickshulker;
 
 import fi.dy.masa.litematica.world.SchematicWorldHandler;
 import fi.dy.masa.litematica.world.WorldSchematic;
+import fi.dy.masa.malilib.util.restrictions.UsageRestriction;
 import me.aleksilassila.litematica.printer.config.Configs;
+import me.aleksilassila.litematica.printer.enums.ExcavateListMode;
 import me.aleksilassila.litematica.printer.handler.FeatureModuleBase;
 import me.aleksilassila.litematica.printer.handler.FeatureModuleSet;
 import me.aleksilassila.litematica.printer.handler.HudStatsManager;
 import me.aleksilassila.litematica.printer.handler.scan.ScanIntent;
 import me.aleksilassila.litematica.printer.handler.handlers.PrintHandler;
 import me.aleksilassila.litematica.printer.handler.handlers.print.*;
+import me.aleksilassila.litematica.printer.utils.minecraft.FluidContainment;
+import me.aleksilassila.litematica.printer.integration.inventory.MaterialRequestCoordinator;
+import me.aleksilassila.litematica.printer.integration.inventory.PlayerInventoryProvider;
 import me.aleksilassila.litematica.printer.integration.litematica.LitematicaAdapter;
 import me.aleksilassila.litematica.printer.printer.PrinterBox;
 import me.aleksilassila.litematica.printer.runtime.RuntimeAccess;
@@ -89,6 +94,31 @@ class WaterMiningContinuityTest {
             f.handler.positions().forEach(positions::add);
             assertEquals(List.of(SECOND, TARGET, ORDINARY), positions,
                     "A small scan budget must reach the active break before deferred targets");
+        }
+    }
+
+    @Test void addingAnActiveIceBreakToTheBlacklistReleasesOtherPrintWork() throws Exception {
+        var limiter = Configs.Break.BREAK_LIMITER.getOptionListValue();
+        var listType = Configs.Break.BREAK_LIMIT.getOptionListValue();
+        var blacklist = List.copyOf(Configs.Break.BREAK_BLACKLIST.getStrings());
+        try (var f = new PrintFixture()) {
+            Configs.Break.BREAK_LIMITER.setOptionListValue(ExcavateListMode.CUSTOM);
+            Configs.Break.BREAK_LIMIT.setOptionListValue(UsageRestriction.ListType.NONE);
+            f.waterTask(true);
+            f.handler.canIterationBlockPos(TARGET);
+            assertTrue(f.port.destroying);
+
+            Configs.Break.BREAK_BLACKLIST.setStrings(List.of("minecraft:ice"));
+            Configs.Break.BREAK_LIMIT.setOptionListValue(UsageRestriction.ListType.BLACKLIST);
+            assertTrue(f.handler.canIterationBlockPos(ORDINARY), "Blocked ice mining must release unrelated placement");
+            f.idleInput(false);
+            assertFalse(f.port.destroying);
+            assertEquals(ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK,
+                    f.connection.packets.getLast().getAction());
+        } finally {
+            Configs.Break.BREAK_LIMITER.setOptionListValue(limiter);
+            Configs.Break.BREAK_LIMIT.setOptionListValue(listType);
+            Configs.Break.BREAK_BLACKLIST.setStrings(blacklist);
         }
     }
 
@@ -194,6 +224,8 @@ class WaterMiningContinuityTest {
         TestHandler() { super(null); }
         @Override protected boolean canReachIterationPosition(BlockPos pos) { return reachable; }
         @Override protected boolean isInSelectionRange(BlockPos pos) { return selected; }
+        @Override protected Predicate<BlockPos> createScanReachPredicate() { return this::canReachIterationPosition; }
+        @Override protected Predicate<BlockPos> createSelectionRangePredicate() { return this::isInSelectionRange; }
         @Override protected boolean isSchematicBlock(BlockPos pos) { return schematic; }
         Iterable<BlockPos> positions() { return super.getIterationPositions(this.scope); }
         @Override protected List<PrinterBox> getScanSourceBoxes(PrinterBox box) { return List.of(box); }
@@ -238,8 +270,15 @@ class WaterMiningContinuityTest {
             set(handler, FeatureModuleBase.class, "connection", connection);
             set(handler, FeatureModuleBase.class, "scanEngine", scanEngine);
             set(RuntimeAccess.get().modules(), FeatureModuleSet.class, "print", handler);
-            set(handler, FeatureModuleBase.class, "litematica", new LitematicaAdapter());
-            set(handler, FeatureModuleBase.class, "hudStats", new HudStatsManager(null, () -> level.tick));
+            var litematica = new LitematicaAdapter();
+            var hudStats = new HudStatsManager(null, () -> level.tick);
+            set(handler, FeatureModuleBase.class, "litematica", litematica);
+            set(handler, FeatureModuleBase.class, "hudStats", hudStats);
+            set(handler, PrintHandler.class, "placementExecutor", new PrintPlacementExecutor(
+                    scopedRuntime.actionBroker(), scopedRuntime.cooldownUtils(), scopedRuntime.inventorySwitchGuard(),
+                    hudStats, scopedRuntime.missingMaterials(), litematica, new FallingPlacementTracker(),
+                    new MaterialRequestCoordinator(List.of(new PlayerInventoryProvider(client))),
+                    new FluidContainment()));
             set(handler, PrintHandler.class, "targets", targets);
             set(handler, PrintHandler.class, "printTasks", workflows);
             set(handler, PrintHandler.class, "printSkipFilters", new String[0]);

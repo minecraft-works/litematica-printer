@@ -2,11 +2,21 @@
 package me.aleksilassila.litematica.printer.integration.quickshulker;
 
 import java.util.List;
+import me.aleksilassila.litematica.printer.testsupport.UnsafeTestAccess;
 import me.aleksilassila.litematica.printer.config.Configs;
 import me.aleksilassila.litematica.printer.core.action.ResourceLease;
+import me.aleksilassila.litematica.printer.integration.inventory.MaterialRequestCoordinator;
+import me.aleksilassila.litematica.printer.integration.inventory.PlayerInventoryProvider;
+import me.aleksilassila.litematica.printer.runtime.PrinterRuntime;
 import me.aleksilassila.litematica.printer.utils.InventoryUtils;
 import me.aleksilassila.litematica.printer.utils.mods.QuickShulkerBridge;
+import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.EntityEquipment;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.inventory.ContainerInput;
+import net.minecraft.world.inventory.InventoryMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import org.junit.jupiter.api.BeforeAll;
@@ -21,7 +31,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class ManualPickBlockLifecycleTest {
     @BeforeAll static void bootstrap() throws Exception { CancelledSwapLifecycleTest.bootstrap(); }
 
-    private static class Fixture extends PickBlockInventoryExclusionTest.Fixture {
+    static class Fixture extends PickBlockInventoryExclusionTest.Fixture {
         private final Object previousInventoryClient;
 
         Fixture() throws Exception {
@@ -31,13 +41,9 @@ class ManualPickBlockLifecycleTest {
             setInventoryClient(client);
         }
 
-        @SuppressWarnings("removal")
         private static void setInventoryClient(Object client) throws Exception {
-            var access = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-            access.setAccessible(true);
-            var unsafe = (sun.misc.Unsafe) access.get(null);
             var field = InventoryUtils.class.getDeclaredField("client");
-            unsafe.putObject(unsafe.staticFieldBase(field), unsafe.staticFieldOffset(field), client);
+            UnsafeTestAccess.setStaticReference(field, client);
         }
 
         @Override public void close() throws Exception {
@@ -47,11 +53,180 @@ class ManualPickBlockLifecycleTest {
 
     private static CallbackInfoReturnable<InteractionResult> easyPlace(ItemStack stack) throws Exception {
         var type = Class.forName("me.aleksilassila.litematica.printer.mixin.printer.litematica.MixinEasyPlaceUtils");
-        var method = type.getDeclaredMethod("litematicaPrinter$restock", CallbackInfoReturnable.class, ItemStack.class);
+        var method = type.getDeclaredMethod("litematicaPrinter$restock", CallbackInfoReturnable.class, ItemStack.class,
+                net.minecraft.core.BlockPos.class, net.minecraft.world.level.block.state.BlockState.class);
         method.setAccessible(true);
         var callback = new CallbackInfoReturnable<InteractionResult>("handleEasyPlace", true);
-        method.invoke(null, callback, stack);
+        method.invoke(null, callback, stack, net.minecraft.core.BlockPos.ZERO, net.minecraft.world.level.block.Blocks.STONE.defaultBlockState());
         return callback;
+    }
+
+    static class CountingInventory extends Inventory {
+        int searches;
+        int readsOfUnrelatedSlot;
+        CountingInventory(Player player, EntityEquipment equipment) { super(player, equipment); }
+        @Override public int findSlotMatchingItem(ItemStack stack) {
+            searches++;
+            return super.findSlotMatchingItem(stack);
+        }
+        @Override public ItemStack getItem(int slot) {
+            if (slot == 12) readsOfUnrelatedSlot++;
+            return super.getItem(slot);
+        }
+    }
+
+    static class PickMode extends MiningInteractionRegressionTest.GameMode {
+        int swaps, source, selections, lastSentSlot;
+        @Override public void litematica_printer$recordSentHotbarSlot(int slot) {
+            selections++;
+            lastSentSlot = slot;
+        }
+        @Override public void handleContainerInput(int id, int slot, int button, ContainerInput input, Player player) {
+            assertEquals(player.inventoryMenu.containerId, id);
+            assertSame(ContainerInput.SWAP, input);
+            swaps++;
+            source = slot;
+            player.inventoryMenu.clicked(slot, button, input, player);
+        }
+    }
+
+    static class RealPick extends Fixture {
+        final CountingInventory stock = new CountingInventory(player, handEquipment);
+        final PickMode mode = QuickShulkerPacketContractTest.allocate(PickMode.class);
+        RealPick() throws Exception {
+            player.inventory = stock;
+            CancelledSwapLifecycleTest.set(client.level, net.minecraft.world.level.Level.class, "isClientSide", true);
+            CancelledSwapLifecycleTest.set(player, net.minecraft.world.entity.Entity.class, "level", client.level);
+            CancelledSwapLifecycleTest.set(player, net.minecraft.world.entity.LivingEntity.class, "equipment", handEquipment);
+            CancelledSwapLifecycleTest.set(player, Player.class, "inventoryMenu", new InventoryMenu(stock, true, player));
+            player.containerMenu = player.inventoryMenu;
+            client.gameMode = mode;
+            CancelledSwapLifecycleTest.set(runtime, PrinterRuntime.class, "materialRequests",
+                    new MaterialRequestCoordinator(List.of(new PlayerInventoryProvider(client), external, next)));
+        }
+        boolean pick(ItemStack stack) {
+            stock.readsOfUnrelatedSlot = 0;
+            return QuickShulkerBridge.handleRealPickBlock(client, stack);
+        }
+        List<Integer> sentHotbarSlots() {
+            return connection.packets.stream().filter(ServerboundSetCarriedItemPacket.class::isInstance)
+                    .map(packet -> ((ServerboundSetCarriedItemPacket) packet).getSlot()).toList();
+        }
+    }
+
+    @ParameterizedTest @ValueSource(ints = {4, 16, Inventory.SLOT_OFFHAND})
+    void realPickSelectsTheMatchedStackAfterOneSearch(int source) throws Exception {
+        try (var f = new RealPick()) {
+            var wanted = new ItemStack(Items.WHITE_BANNER);
+            wanted.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME, net.minecraft.network.chat.Component.literal("target"));
+            f.stock.setItem(0, new ItemStack(Items.WHITE_BANNER));
+            f.stock.setItem(source, wanted.copy());
+            assertTrue(f.pick(wanted));
+            assertEquals(1, f.stock.searches);
+            assertEquals(0, f.stock.readsOfUnrelatedSlot);
+            assertTrue(ItemStack.isSameItemSameComponents(wanted, f.stock.getItem(f.stock.getSelectedSlot())));
+            assertEquals(1, f.mode.selections);
+            assertEquals(f.stock.getSelectedSlot(), f.mode.lastSentSlot);
+            assertEquals(List.of(f.mode.lastSentSlot), f.sentHotbarSlots());
+            assertEquals(source == 4 ? 0 : 1, f.mode.swaps);
+            if (source != 4) assertEquals(source == Inventory.SLOT_OFFHAND ? InventoryMenu.SHIELD_SLOT : source, f.mode.source);
+            assertTrue(f.external.sent.isEmpty());
+            assertEquals(0, f.next.calls);
+        }
+    }
+
+    @Test void sameTickPickBackToTheOriginalSlotRecordsBothSentSelections() throws Exception {
+        try (var f = new RealPick()) {
+            var wanted = new ItemStack(Items.STONE);
+            f.stock.setItem(0, wanted);
+            InventoryUtils.setHotbarSlot(4, f.stock);
+            assertTrue(f.pick(wanted));
+            assertTrue(f.pick(wanted));
+            assertEquals(List.of(4, 0), f.sentHotbarSlots());
+            assertEquals(2, f.mode.selections);
+            assertEquals(0, f.mode.lastSentSlot);
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void missingRealPickChecksLooseStockOnceAndHonorsTheProviderSwitch(boolean enabled) throws Exception {
+        try (var f = new RealPick()) {
+            f.external.enabled = enabled;
+            Configs.Placement.QUICK_SHULKER.setBooleanValue(false);
+            var stone = new ItemStack(Items.STONE);
+            assertEquals(enabled, f.pick(stone));
+            assertEquals(1, f.stock.searches);
+            assertEquals(0, f.stock.readsOfUnrelatedSlot, "The first provider dispatch already knows loose stock is absent");
+            if (enabled) {
+                assertTrue(f.pick(stone));
+                assertTrue(f.pick(new ItemStack(Items.DIRT)));
+                assertEquals(1, f.stock.searches);
+            }
+            assertEquals(enabled ? List.of(Items.STONE) : List.of(), f.external.sent);
+            assertEquals(enabled ? 0 : 1, f.next.calls);
+            assertEquals(0, f.mode.swaps);
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void missingOrdinaryPickScansOnceThenChecksForDeliveryOnLaterTicks(boolean realPick) throws Exception {
+        try (var f = new RealPick()) {
+            var stone = new ItemStack(Items.STONE);
+            f.stock.readsOfUnrelatedSlot = 0;
+            assertTrue(realPick ? f.pick(stone)
+                    : easyPlace(stone).isCancelled());
+            assertEquals(realPick ? 0 : 1, f.stock.readsOfUnrelatedSlot, "Only the input checks loose stock before dispatch");
+            var requests = f.runtime.materialRequests();
+            long token = requests.activeToken();
+            assertNotEquals(0, token);
+            requests.tick();
+            assertEquals(token, requests.activeToken());
+            if (!realPick) assertEquals(2, f.stock.readsOfUnrelatedSlot, "An outstanding request must check fresh inventory");
+            f.stock.setItem(2, stone);
+            requests.tick();
+            assertFalse(requests.isBusy());
+            assertTrue(requests.wasPickDelivered(token));
+            assertEquals(List.of(Items.STONE), f.external.sent);
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void realPickCompletesOnlyAfterTheExactLooseStackArrives(boolean equippedPumpkin) throws Exception {
+        try (var f = new RealPick()) {
+            var wanted = new ItemStack(equippedPumpkin ? Items.CARVED_PUMPKIN : Items.WHITE_BANNER);
+            var other = wanted.copy();
+            if (equippedPumpkin) f.handEquipment.set(net.minecraft.world.entity.EquipmentSlot.HEAD, other);
+            else {
+                other.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME, net.minecraft.network.chat.Component.literal("keep"));
+                f.stock.setItem(11, other);
+            }
+            assertTrue(f.pick(wanted));
+            var requests = f.runtime.materialRequests();
+            long token = requests.activeToken();
+            assertNotEquals(0, token);
+            for (int i = 0; i < 3; i++) requests.tick();
+            assertEquals(token, requests.activeToken());
+            assertTrue(f.pick(wanted));
+            f.stock.setItem(2, wanted.copy());
+            requests.tick();
+            assertTrue(requests.wasPickDelivered(token));
+            assertEquals(2, f.stock.getSelectedSlot());
+            assertEquals(List.of(wanted.getItem()), f.external.sent);
+            assertEquals(0, f.next.calls);
+        }
+    }
+
+    @Test void aStackOnTheCursorBlocksRealPickBeforeAnySearchOrSwap() throws Exception {
+        try (var f = new RealPick()) {
+            var cursor = new ItemStack(Items.DIRT);
+            f.player.inventoryMenu.setCarried(cursor);
+            f.stock.setItem(16, new ItemStack(Items.STONE));
+            assertTrue(f.pick(new ItemStack(Items.STONE)));
+            assertSame(cursor, f.player.inventoryMenu.getCarried());
+            assertEquals(0, f.stock.searches);
+            assertEquals(0, f.mode.swaps);
+            assertTrue(f.external.sent.isEmpty());
+        }
     }
 
     @ParameterizedTest
@@ -64,7 +239,7 @@ class ManualPickBlockLifecycleTest {
             var callback = easyPlace(new ItemStack(Items.STONE));
             assertTrue(callback.isCancelled(), "Do not run native picking or placement while acquisition is pending");
             assertSame(InteractionResult.FAIL, callback.getReturnValue());
-            assertEquals(List.of(Items.STONE), f.api.sent);
+            assertEquals(List.of(Items.STONE), f.external.sent);
             long token = f.coordinator.activeToken();
             Configs.Core.WORK_SWITCH.setBooleanValue(false);
             Configs.Core.PRINT.setBooleanValue(false);
@@ -75,9 +250,8 @@ class ManualPickBlockLifecycleTest {
                 assertEquals(token, f.coordinator.activeToken(), "Feature cancellation must not replace a manual token");
                 assertTrue(f.broker.isResourceHeld(ResourceLease.INVENTORY));
             }
-            assertEquals(List.of(Items.STONE), f.api.sent, "Repeated Easy Place must not duplicate the external request");
+            assertEquals(List.of(Items.STONE), f.external.sent, "Repeated Easy Place must not duplicate the external request");
             f.player.inventory.setItem(2, new ItemStack(Items.STONE, 16));
-            f.api.pending = ItemStack.EMPTY;
             f.coordinator.tick();
             assertFalse(easyPlace(new ItemStack(Items.STONE)).isCancelled(), "Arrival returns control to native Easy Place");
             assertFalse(f.coordinator.isBusy());
@@ -99,7 +273,7 @@ class ManualPickBlockLifecycleTest {
                 assertTrue(consumed);
                 f.coordinator.tick();
             }
-            assertTrue(f.api.sent.isEmpty());
+            assertTrue(f.external.sent.isEmpty());
             f.assertSyncStillOwnsInventory();
         }
     }
@@ -114,7 +288,7 @@ class ManualPickBlockLifecycleTest {
             assertFalse(f.broker.isResourceHeld(ResourceLease.INVENTORY));
             assertTrue(easyPlace(new ItemStack(Items.DIRT)).isCancelled());
             assertNotEquals(previous, f.coordinator.activeToken());
-            assertEquals(List.of(Items.STONE, Items.DIRT), f.api.sent);
+            assertEquals(List.of(Items.STONE, Items.DIRT), f.external.sent);
         }
     }
 }

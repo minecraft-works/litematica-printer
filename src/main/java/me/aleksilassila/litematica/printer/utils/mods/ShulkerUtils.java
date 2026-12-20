@@ -1,5 +1,6 @@
 package me.aleksilassila.litematica.printer.utils.mods;
 
+import me.aleksilassila.litematica.printer.PrinterDebug;
 import fi.dy.masa.malilib.config.IConfigOptionListEntry;
 import me.aleksilassila.litematica.printer.config.Configs;
 import me.aleksilassila.litematica.printer.enums.QuickShulkerModeType;
@@ -13,7 +14,6 @@ import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.item.ItemStack;
 import me.aleksilassila.litematica.printer.integration.quickshulker.QuickShulkerClicks;
 import me.aleksilassila.litematica.printer.integration.quickshulker.ShulkerCursorRecovery;
-import me.aleksilassila.litematica.printer.integration.quickshulker.QuickShulkerDiagnostics;
 import me.aleksilassila.litematica.printer.integration.quickshulker.InventoryRecoveryFence;
 
 @SuppressWarnings({"DataFlowIssue", "SpellCheckingInspection"})
@@ -63,10 +63,6 @@ public class ShulkerUtils {
 
     public static boolean isRecovering() { return recovery.active(); }
 
-    public static void onSlotUpdate(int containerId, int slot, ItemStack stack) {
-        recovery.observe(containerId, slot, stack);
-    }
-
     /** Keep the attempt alive after timeout: a delayed server pickup still needs returning. */
     public static void recoverFailedOpen() {
         if (recovery.active()) return;
@@ -108,10 +104,10 @@ public class ShulkerUtils {
         }
         if (!recoveryFence.complete()) return;
         if (menu.getCarried().isEmpty()) {
-            QuickShulkerDiagnostics.log("cursor-recovered slot=" + recovery.slot());
+            if (PrinterDebug.INVENTORY_RECOVERY.sample()) PrinterDebug.log("box cursor recovered slot={}", recovery.slot());
             clearOpenAttempt();
         } else if (recovery.shouldReturn(menu.getCarried(), menu.slots.get(recovery.slot()).getItem())) {
-            QuickShulkerDiagnostics.log("cursor-recovery slot=" + recovery.slot());
+            if (PrinterDebug.INVENTORY_RECOVERY.sample()) PrinterDebug.log("box returning cursor slot={}", recovery.slot());
             recovery.markReturnSent();
             QuickShulkerClicks.sendWithFullSync(menu, recovery.slot(), 0, ContainerInput.PICKUP);
             requestRecoveryFence(connection);

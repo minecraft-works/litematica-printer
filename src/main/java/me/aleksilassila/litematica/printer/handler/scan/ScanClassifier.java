@@ -1,9 +1,12 @@
 package me.aleksilassila.litematica.printer.handler.scan;
 
+import me.aleksilassila.litematica.printer.enums.BlockMatchResult;
 import net.minecraft.world.level.block.BaseRailBlock;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LiquidBlock;
+import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.SlabType;
 import org.jetbrains.annotations.Nullable;
 
 import static me.aleksilassila.litematica.printer.utils.minecraft.BlockUtils.isReplaceable;
@@ -42,7 +45,7 @@ final class ScanClassifier {
             boolean breakExtraBlocks
     ) {
         if (schematicState == null) return 0;
-        if (schematicState.equals(worldState) && !(schematicState.getBlock() instanceof BaseRailBlock)) return 0;
+        if (BlockMatchResult.matchesPlacement(schematicState, worldState) && !(schematicState.getBlock() instanceof BaseRailBlock)) return 0;
         if (!schematicState.isAir()) {
             return (byte) (ScanFlags.SCHEMATIC_SAMPLED | ScanFlags.SCHEMATIC_NON_AIR);
         }
@@ -53,9 +56,11 @@ final class ScanClassifier {
     }
 
     private static byte fillFlags(BlockState state, boolean hasFillSupport) {
+        // A support click can merge a selected single slab with the same item.
         boolean potential = state.isAir()
                 || state.getBlock() instanceof LiquidBlock
-                || isReplaceable(state);
+                || isReplaceable(state)
+                || state.getBlock() instanceof SlabBlock && state.getValue(SlabBlock.TYPE) != SlabType.DOUBLE;
         return potential && hasFillSupport ? ScanFlags.BASE_FILL_TARGET : 0;
     }
 }

@@ -2,9 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-[![GitHub Actions](https://github.com/Yur1Ca/litematica-printer/actions/workflows/build.yml/badge.svg)](https://github.com/Yur1Ca/litematica-printer/actions/workflows/build.yml)
 [![Modrinth](https://img.shields.io/modrinth/dt/nriQwbvD?logo=modrinth&label=Modrinth)](https://modrinth.com/mod/litematica-printer-hana)
-[![GitHub release](https://img.shields.io/github/v/release/Yur1Ca/litematica-printer?include_prereleases&label=GitHub)](https://github.com/Yur1Ca/litematica-printer/releases)
 [![License](https://img.shields.io/github/license/Yur1Ca/litematica-printer)](LICENSE.md)
 
 Litematica Printer — Hana is a client-side Fabric mod that adds automated schematic building to Litematica. It restores a schematic by placing the correct blocks around the player and also provides filling, fluid removal, mining, bedrock breaking, inventory assistance, and related utilities.
@@ -14,10 +12,8 @@ This repository is an independently maintained continuation of earlier Litematic
 ## Download and release channels
 
 - [Modrinth](https://modrinth.com/mod/litematica-printer-hana) provides the multi-version Wrapper JAR and is recommended when launcher or Mod Menu update detection is desired.
-- [GitHub Releases](https://github.com/Yur1Ca/litematica-printer/releases) also provides standalone JARs for individual Minecraft versions.
-- Automated `devXXX` builds are published as **Alpha** versions.
-- Manual runs of the `release` workflow on `master` publish **Beta** versions to GitHub Releases and Modrinth.
-- There is currently no stable release channel.
+- New versions use **RC** tags. On Modrinth, look for versions such as `Hana-RC3` under **Release**.
+- Forgejo releases include the Wrapper and standalone JARs for each Minecraft version. Older versions remain available on [GitHub Releases](https://github.com/Yur1Ca/litematica-printer/releases).
 
 ## Supported Minecraft versions
 
@@ -28,7 +24,7 @@ The `master` branch supports the following Minecraft versions.
 - 26.2
 - 26.3
 
-The [`old` branch](https://github.com/Yur1Ca/litematica-printer/tree/old) preserves the complete project snapshot from before this split, including its earlier Minecraft version support. It is archived and no longer maintained; automatic builds and development publishing only run for `master`. Historical validation reports describe the version matrix at the time they were written.
+The [`old` branch](https://github.com/Yur1Ca/litematica-printer/tree/old) preserves the complete project snapshot from before this split, including its earlier Minecraft version support. It is archived and no longer maintained. Historical validation reports describe the version matrix at the time they were written.
 
 ## Requirements
 
@@ -44,7 +40,6 @@ Optional integrations:
 - [Tweakeroo](https://modrinth.com/mod/tweakeroo)
 - [Quick Shulker](https://github.com/MoRanpcy/quickshulker)
 - [Take It Out](https://modrinth.com/mod/takeitout), where a compatible version is available
-- [Chest Tracker](https://github.com/ponuing/ChestTracker), on versions with a matching upstream build. There is currently no matching 26.3 release; do not load the 26.2 mod in a 26.3 client.
 - [Neko-Carpet-Addition](https://github.com/YoshinoShizuka/Neko-Carpet-Addition), for server-side Void Warehouse integration with a matching server version
 
 Dependency versions must match the Minecraft version being launched.
@@ -78,8 +73,7 @@ Dependency versions must match the Minecraft version being launched.
 - If the server forcibly closes a container during transfer, synchronization waits for a full inventory confirmation before pausing. The server handles the carried stack; vanilla may drop items that cannot fit in your inventory.
 
 - Quick Shulker material retrieval and ordered return.
-- Take It Out remote material retrieval on supported versions.
-- Chest Tracker retrieval from containers explicitly cached inside the active Litematica selection on supported versions.
+- Take It Out can handle manual pick-block and Easy Place through its own supported inputs when Printer's enabled material sources have no item.
 - Void Warehouse: retrieve missing materials from the server warehouse and optionally include its stock in the material list's available counts. The server needs a matching version of [Neko-Carpet-Addition](https://github.com/YoshinoShizuka/Neko-Carpet-Addition), with both the `voidWarehouse` and `voidWarehouseRestock` Carpet rules enabled.
 - Void Warehouse leftovers: restocking hands out whole stacks, so unused remainders are returned to the warehouse in bulk - once printing stops, and while printing whenever 3 or fewer inventory slots are free. Only items the warehouse actually supplied are returned; your own stacks are never touched.
 - Void Warehouse direct placement: in survival mode, ordinary block placements prefer stock held by the server warehouse. The server reserves one item for vanilla placement, without sending a stack through your inventory; carried materials remain available. Cancelled or failed attempts normally refund it. If a third-party hook throws after placement starts and the outcome is uncertain, that one item is charged conservatively. Requires a matching Neko-Carpet-Addition server with `voidWarehouse`, `voidWarehouseRestock` and the new `voidWarehouseDirectPlace` rule enabled. The new server rule defaults to `false`.
@@ -132,6 +126,14 @@ If a vanilla block is placed incorrectly even at a conservative work interval, s
 
 ![Recommended pick-block slots](预设位置.png)
 
+### Client debug logging
+
+1. In your launcher's **JVM arguments** for this Minecraft instance, add `-Dprint.debug=true` and restart the game.
+2. Reproduce the issue and note what you were doing and the approximate time.
+3. Before starting the game again, attach the instance's `logs/latest.log` to your report. Search for `[PrinterDebug] client started` to check that logging was enabled. Other `[PrinterDebug]` entries show why work paused, which source supplied materials, and what happened during placement, mining or container transfers.
+
+Logging is off by default. Repeated events of the same kind are sampled, so a log line can represent one of many placements or tool changes. To turn logging off, remove the argument and restart. If you still use an older debug flag, set `-Dprint.debug=false` and restart to override it.
+
 ## Support and contributing
 
 - Use [GitHub Discussions](https://github.com/Yur1Ca/litematica-printer/discussions) for installation help, configuration questions, compatibility discussions, and general feedback.
@@ -154,9 +156,9 @@ Build outputs:
 
 The first build downloads Minecraft and mod dependencies and may require a working connection to their Maven repositories.
 
-Push builds on `master` compile and package all supported versions, but run tests only for the main development version in `versions/mainProject` (currently `26.1`). Pull requests keep the full test matrix. Manual runs of the `build` workflow default to `full`, with `main` also available. The local build command above still runs all checks. Runs of the `build` workflow upload a `gradle-profile` artifact with task timings; compare it with the Actions step timings to distinguish cache restoration from compilation and tests.
+Forgejo skips ordinary pushes. Pull requests that affect the build or source on `master` run tests for all versions. Manual runs of `build` package all versions and default to `full`. Choose `main` to run tests only for the version in `versions/mainProject`. These builds upload workflow artifacts only. The `gradle-profile` artifact is available when Gradle produces a timing report.
 
-For a Beta release, run the `release` workflow from `master` and provide `target_release_tag`. It builds the complete Wrapper with all checks, uploads the Wrapper and all four standalone JARs to the specified GitHub Release, and publishes the Wrapper to Modrinth. There is no separate legacy version set on `master`.
+To publish, manually run the Forgejo `release` workflow on `master`. Enter `RC` followed by a positive integer in `target_release_tag`. For example, `RC3` produces `Litematica-Printer-Hana-RC3.jar` and the Modrinth version `Hana-RC3`. After all checks pass, the workflow uploads the Wrapper and standalone JARs to Forgejo. Only this workflow publishes the Wrapper to Modrinth.
 
 ## Acknowledgements
 

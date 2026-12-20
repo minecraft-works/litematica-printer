@@ -8,12 +8,14 @@ import me.aleksilassila.litematica.printer.core.runtime.RuntimeComponent;
 import me.aleksilassila.litematica.printer.core.runtime.RuntimeEvent;
 import me.aleksilassila.litematica.printer.config.Configs;
 import me.aleksilassila.litematica.printer.printer.action.ActionPort;
-import me.aleksilassila.litematica.printer.utils.InventoryUtils;
+import me.aleksilassila.litematica.printer.utils.mods.ShulkerUtils;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
 
-import java.util.Collection;
+import java.util.Set;
+
 
 /** Public adapter around the Quick Shulker request and ordered-restore controllers. */
 public final class QuickShulkerAdapter implements InventoryProvider, RuntimeComponent {
@@ -37,7 +39,28 @@ public final class QuickShulkerAdapter implements InventoryProvider, RuntimeComp
     }
 
     @Override
+    public boolean supportsCarriedBoxFallback() { return true; }
+
+    @Override
+    public boolean supports(MaterialRequest request) {
+        return true;
+    }
+
+    OrderedStorageController orderedStorage() { return this.orderedStorage; }
+
+    /** Consumes the print requests whose source was found but had no usable destination. */
+    public Set<Item> takePrintSpaceWaits() {
+        return this.requests.takePrintSpaceWaits();
+    }
+
+    public boolean protectsStoredCounterpart(Item item) {
+        return this.orderedStorage.protectsStoredCounterpart(item);
+    }
+
+    @Override
     public long pendingTimeoutTicks() {
+        // Batched clicks already went to the server and own a bounded, real-time confirmation fence.
+        if (this.requests.waitingForPrintBatch()) return Long.MAX_VALUE;
         // Open, clear an occupied hotbar slot, extract, plus cancellation/recovery margin.
         return 160L;
     }
@@ -48,8 +71,7 @@ public final class QuickShulkerAdapter implements InventoryProvider, RuntimeComp
                 && !(this.externalRequestActive && request.source() == MaterialRequest.Source.PICK_BLOCK)) {
             return new MaterialReservation(request.token(), MaterialReservation.State.UNAVAILABLE);
         }
-        if (this.requests.isCancelling() || this.orderedStorage.isDraining()
-                || me.aleksilassila.litematica.printer.utils.mods.ShulkerUtils.isRecovering()) {
+        if (this.needsInventoryCleanup()) {
             return new MaterialReservation(request.token(), MaterialReservation.State.PENDING);
         }
         if (!Configs.Placement.QUICK_SHULKER.getBooleanValue()) {
@@ -58,7 +80,7 @@ public final class QuickShulkerAdapter implements InventoryProvider, RuntimeComp
         if (!this.acquireResources()) {
             return new MaterialReservation(request.token(), MaterialReservation.State.PENDING);
         }
-        this.requests.requestItems(request.acceptedItems(), request.emptyShulkerOnly());
+        this.requests.requestItems(request);
         this.attemptedToken = request.token();
         // Resolve the queued lookup immediately. A non-empty requested-item set only means that
         // we still need to search the carried shulker boxes; it does not mean that an inventory
@@ -66,16 +88,22 @@ public final class QuickShulkerAdapter implements InventoryProvider, RuntimeComp
         // material hold MAIN_HAND/INVENTORY until the next tick, so printing never reaches the
         // other schematic targets that the player does carry.
         boolean operationStarted = this.requests.switchItem();
+        if (this.requests.expiredPrint(request.token())) {
+            this.synchronizeResources();
+            return new MaterialReservation(request.token(), MaterialReservation.State.CANCELLED);
+        }
         MaterialReservation.State state = operationStarted && this.requests.hasPendingSwitchRequest()
                 ? MaterialReservation.State.PENDING : MaterialReservation.State.UNAVAILABLE;
-        if (state == MaterialReservation.State.UNAVAILABLE) {
-            this.releaseResources();
-        }
+        this.synchronizeResources();
         return new MaterialReservation(request.token(), state);
     }
 
     @Override
     public MaterialReservation status(MaterialRequest request) {
+        if (this.requests.expiredPrint(request.token())) {
+            this.synchronizeResources();
+            return new MaterialReservation(request.token(), MaterialReservation.State.CANCELLED);
+        }
         if (!Configs.Placement.QUICK_SHULKER.getBooleanValue()) {
             this.reset();
             return new MaterialReservation(request.token(), MaterialReservation.State.UNAVAILABLE);
@@ -83,7 +111,7 @@ public final class QuickShulkerAdapter implements InventoryProvider, RuntimeComp
         if (this.requests.hasPendingSwitchRequest()) {
             return new MaterialReservation(request.token(), MaterialReservation.State.PENDING);
         }
-        Item availableItem = findAvailableItem(request);
+        Item availableItem = request.findAvailableItem(Minecraft.getInstance().player);
         if (availableItem != null) {
             this.releaseResources();
             return MaterialReservation.available(request, availableItem);
@@ -91,39 +119,27 @@ public final class QuickShulkerAdapter implements InventoryProvider, RuntimeComp
         if (!this.resourcesAcquired && this.attemptedToken != request.token()) {
             return this.request(request);
         }
-        MaterialReservation.State state = this.requests.hasPendingSwitchRequest()
-                ? MaterialReservation.State.PENDING : MaterialReservation.State.UNAVAILABLE;
-        if (state == MaterialReservation.State.UNAVAILABLE) {
-            this.releaseResources();
-        }
-        return new MaterialReservation(request.token(), state);
+        this.releaseResources();
+        return new MaterialReservation(request.token(), MaterialReservation.State.UNAVAILABLE);
     }
 
     public boolean switchItem() {
         return this.requests.switchItem();
     }
 
+    @Override
+    public boolean guardUnopenedPrint(MaterialRequest request, java.util.function.BooleanSupplier stillReachable) {
+        return this.requests.guardUnopenedPrint(request, stillReachable);
+    }
+
+    @Override
+    public boolean blocksPrinterWhilePending() {
+        return !this.requests.waitingForOpenCooldown();
+    }
+
     public boolean hasPendingRequest() {
         return Configs.Placement.QUICK_SHULKER.getBooleanValue()
                 && this.requests.hasPendingSwitchRequest();
-    }
-
-    /** Starts a nested-container extraction requested by another material provider. */
-    public boolean requestItemsDirect(Collection<Item> items) {
-        if (this.orderedStorage.isDraining() || !Configs.Placement.QUICK_SHULKER.getBooleanValue()
-                || items == null || items.isEmpty()) {
-            return false;
-        }
-        if (!Configs.Core.WORK_SWITCH.getBooleanValue()) {
-            this.allowExternalRequest();
-        }
-        if (!this.acquireResources()) {
-            return false;
-        }
-        this.requests.requestItems(items);
-        boolean started = this.requests.switchItem();
-        this.synchronizeResources();
-        return started;
     }
 
     public boolean isOpenHandler() {
@@ -163,12 +179,12 @@ public final class QuickShulkerAdapter implements InventoryProvider, RuntimeComp
     public void tick() {
         if (Configs.Core.WORK_SWITCH.getBooleanValue()) this.orderedStorage.endStoppedReturns();
         this.orderedStorage.deferUnopenedRestoreForBedrock();
-        if (this.requests.isCancelling() || this.orderedStorage.isDraining()
-                || me.aleksilassila.litematica.printer.utils.mods.ShulkerUtils.isRecovering()) {
+        if (this.needsInventoryCleanup()) {
             if (!this.acquireResources()) return;
             this.cancelDisabledDrain();
             this.requests.tickCancellation();
             this.orderedStorage.tick();
+            this.resumePrintAfterReturn();
             this.synchronizeResources();
             return;
         }
@@ -186,25 +202,24 @@ public final class QuickShulkerAdapter implements InventoryProvider, RuntimeComp
     }
 
     public void onSlotUpdate(int containerId, int slot, net.minecraft.world.item.ItemStack stack) {
-        this.observeSlotUpdate(containerId, slot, stack);
+        this.requests.onSlotUpdate(containerId, slot, stack);
         if (this.prepareConfirmationAdvance()) this.requests.completeTransfer();
         this.synchronizeResources();
     }
 
-    /** Full snapshots observe every slot before any acknowledgement can start the next swap. */
-    public void observeSlotUpdate(int containerId, int slot, net.minecraft.world.item.ItemStack stack) {
-        this.requests.onSlotUpdate(containerId, slot, stack);
-    }
-
     public void onInventoryContent(int containerId, java.util.List<net.minecraft.world.item.ItemStack> items,
                                    net.minecraft.world.item.ItemStack carried) {
+        // Observe both ends before advancing. This snapshot cannot acknowledge the next click.
+        this.requests.observeTransferSnapshot(containerId, items, carried);
+        this.requests.observePlayerInventorySnapshot(containerId, items.size());
         this.cancelDisabledDrain();
         if (this.orderedStorage.onInventoryContent(containerId, items, carried)) {
+            this.resumePrintAfterReturn();
             this.synchronizeResources();
             return;
         }
         if (this.requests.isCancelling()) {
-            this.requests.finishCancellation(containerId, items.size());
+            this.requests.finishCancellation(containerId, items, carried);
             this.synchronizeResources();
             return;
         }
@@ -222,9 +237,27 @@ public final class QuickShulkerAdapter implements InventoryProvider, RuntimeComp
         this.synchronizeResources();
     }
 
+    /** The ordered server marker can arrive between ticks, after the full contents packet. */
+    public void onInventorySynchronized() {
+        if (this.orderedStorage.waitingForBatchReceipt()) {
+            this.orderedStorage.tick();
+            this.resumePrintAfterReturn();
+        } else if (this.requests.waitingForPrintBatch()) {
+            if (this.prepareConfirmationAdvance()) this.requests.completeTransfer();
+        } else return;
+        this.synchronizeResources();
+    }
+
+    private void resumePrintAfterReturn() {
+        if (!this.orderedStorage.hasPendingRestore() && this.requests.awaitingPrintSpace()
+                && Configs.Core.WORK_SWITCH.getBooleanValue() && Configs.Placement.QUICK_SHULKER.getBooleanValue()
+                && !this.requests.isCancelling() && !ShulkerUtils.isRecovering()) {
+            this.requests.switchItem();
+        }
+    }
+
     private boolean prepareConfirmationAdvance() {
-        if (this.requests.isCancelling() || this.orderedStorage.isDraining()
-                || me.aleksilassila.litematica.printer.utils.mods.ShulkerUtils.isRecovering()) {
+        if (this.needsInventoryCleanup()) {
             this.cancelDisabledDrain();
             this.requests.tickCancellation();
             return false;
@@ -242,8 +275,16 @@ public final class QuickShulkerAdapter implements InventoryProvider, RuntimeComp
         if (!this.orderedStorage.returnsEnabled()) this.orderedStorage.cancelDrain();
     }
 
-    public void onMainHandUse(LocalPlayer player) {
-        this.orderedStorage.onMainHandUse(player);
+    private boolean needsInventoryCleanup() {
+        return this.requests.isCancelling() || this.orderedStorage.isDraining() || ShulkerUtils.isRecovering();
+    }
+
+    public void onMainHandUse(LocalPlayer player, boolean usedStack) {
+        this.orderedStorage.onMainHandUse(player, usedStack);
+    }
+
+    public void onPrinterInventorySwap(int source, ItemStack previousSource, int hand, ItemStack previousHand) {
+        this.orderedStorage.onPrinterInventorySwap(source, previousSource, hand, previousHand);
     }
 
     @Override
@@ -268,7 +309,10 @@ public final class QuickShulkerAdapter implements InventoryProvider, RuntimeComp
         // The action broker has discarded its leases at this epoch boundary.
         this.resourcesAcquired = false;
         if ("work_switch_off".equals(event.reason()) && !Configs.Core.WORK_SWITCH.getBooleanValue()) {
-            this.orderedStorage.beginStoppedReturns(this.requests.hasUnsettledWithdrawal(), this.requests.movingBorrowedSlot());
+            this.requests.cancelPendingWorkOpen();
+            boolean canSyncPlayerMenu = !this.requests.isOpenHandler() && !this.needsInventoryCleanup();
+            this.orderedStorage.beginStoppedReturns(this.requests.hasUnsettledWithdrawal(), canSyncPlayerMenu,
+                    this.requests::playerStackBeforeWithdrawal);
         } else {
             this.orderedStorage.endStoppedReturns();
         }
@@ -277,12 +321,12 @@ public final class QuickShulkerAdapter implements InventoryProvider, RuntimeComp
             this.orderedStorage.discardForClientScopeChange();
             this.requests.discardForClientScopeChange();
         }
-        me.aleksilassila.litematica.printer.utils.mods.ShulkerUtils.onRuntimeReset(event.reason());
+        ShulkerUtils.onRuntimeReset(event.reason());
         this.reset();
     }
 
     private void synchronizeResources() {
-        boolean busy = this.requests.hasPendingSwitchRequest()
+        boolean busy = this.requests.hasPendingSwitchRequest() && !this.requests.waitingForOpenCooldown()
                 || this.requests.isOpenHandler()
                 || this.orderedStorage.hasPendingRestore();
         if (busy) {
@@ -309,13 +353,4 @@ public final class QuickShulkerAdapter implements InventoryProvider, RuntimeComp
         }
     }
 
-    private static Item findAvailableItem(MaterialRequest request) {
-        for (Item item : request.acceptedItems()) {
-            if (InventoryUtils.playerHasItemInInventory(Minecraft.getInstance().player, item,
-                    request::acceptsStack, request.minimumCount())) {
-                return item;
-            }
-        }
-        return null;
-    }
 }

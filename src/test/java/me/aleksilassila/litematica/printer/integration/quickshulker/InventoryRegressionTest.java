@@ -1,5 +1,6 @@
 package me.aleksilassila.litematica.printer.integration.quickshulker;
 
+import me.aleksilassila.litematica.printer.testsupport.UnsafeTestAccess;
 import me.aleksilassila.litematica.printer.enums.BlockMatchResult;
 import me.aleksilassila.litematica.printer.guide.Result;
 import me.aleksilassila.litematica.printer.guide.Guide;
@@ -7,14 +8,17 @@ import me.aleksilassila.litematica.printer.guide.DefaultGuide;
 import me.aleksilassila.litematica.printer.guide.guides.SkullGuide;
 import me.aleksilassila.litematica.printer.printer.SchematicBlockContext;
 import me.aleksilassila.litematica.printer.printer.action.Action;
+import me.aleksilassila.litematica.printer.utils.InventoryUtils;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.network.chat.Component;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.SkullBlock;
 import net.minecraft.world.level.block.WallSkullBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.AttachFace;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.ItemStack;
@@ -46,10 +50,7 @@ class InventoryRegressionTest {
         //#endif
     }
     static SchematicBlockContext context(BlockState required) throws Exception {
-        Field f = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        f.setAccessible(true);
-        var unsafe = (sun.misc.Unsafe) f.get(null);
-        var ctx = (SchematicBlockContext) unsafe.allocateInstance(SchematicBlockContext.class);
+        var ctx = UnsafeTestAccess.allocate(SchematicBlockContext.class);
         set(ctx, "blockPos", BlockPos.ZERO);
         set(ctx, "currentState", Blocks.AIR.defaultBlockState());
         set(ctx, "requiredState", required);
@@ -80,6 +81,40 @@ class InventoryRegressionTest {
         assertEquals(Items.WITHER_SKELETON_SKULL, action.getRequiredItems(state.getBlock())[0]);
         assertEquals(rotation, Math.floorMod(Math.round(action.getPlayerLook().getYaw() * 16 / 360), 16));
         assertTrue(action.getSides().containsKey(Direction.DOWN));
+    }
+    @ParameterizedTest @EnumSource(AttachFace.class)
+    void leverUsesTheSchematicAttachmentFace(AttachFace face) throws Exception {
+        var lever = Blocks.LEVER.defaultBlockState()
+                .setValue(BlockStateProperties.ATTACH_FACE, face)
+                .setValue(BlockStateProperties.HORIZONTAL_FACING, Direction.WEST);
+        var action = missing(new DefaultGuide(context(lever))).action();
+        var support = switch (face) {
+            case FLOOR -> Direction.DOWN;
+            case WALL -> Direction.EAST;
+            case CEILING -> Direction.UP;
+        };
+        assertEquals(List.of(support), List.copyOf(action.getSides().keySet()));
+    }
+    @Test void circuitLightingDoesNotChangePlacementMatch() {
+        for (var block : List.of(Blocks.REDSTONE_LAMP, Blocks.REDSTONE_TORCH, Blocks.REDSTONE_WALL_TORCH)) {
+            var lit = block.defaultBlockState().setValue(BlockStateProperties.LIT, true);
+            var unlit = lit.setValue(BlockStateProperties.LIT, false);
+            assertTrue(BlockMatchResult.matchesPlacement(lit, unlit));
+            assertTrue(BlockMatchResult.matchesPlacement(unlit, lit));
+        }
+        var eastTorch = Blocks.REDSTONE_WALL_TORCH.defaultBlockState()
+                .setValue(BlockStateProperties.HORIZONTAL_FACING, Direction.EAST);
+        assertFalse(BlockMatchResult.matchesPlacement(eastTorch,
+                eastTorch.setValue(BlockStateProperties.HORIZONTAL_FACING, Direction.WEST)));
+    }
+
+    @Test void passiveAdjustmentRejectsBlockItemsAndModifiedStacks() {
+        var feather = new ItemStack(Items.FEATHER);
+        assertTrue(InventoryUtils.isPassiveInteractionItem(feather));
+        feather.set(DataComponents.CUSTOM_NAME, Component.literal("server interaction item"));
+        assertFalse(InventoryUtils.isPassiveInteractionItem(feather));
+        assertFalse(InventoryUtils.isPassiveInteractionItem(new ItemStack(Items.STONE)));
+        assertFalse(InventoryUtils.isPassiveInteractionItem(new ItemStack(Items.FLINT_AND_STEEL)));
     }
     @Test void filledShulkerMustNotBeSelectedForAnEmptySchematicShulker() throws Exception {
         var required = Blocks.SHULKER_BOX.defaultBlockState();

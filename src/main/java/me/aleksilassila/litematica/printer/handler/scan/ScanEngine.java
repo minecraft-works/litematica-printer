@@ -46,6 +46,8 @@ public final class ScanEngine implements RuntimeComponent {
 
     public RuntimeTiming timing() { return this.cache.timing(); }
 
+    public me.aleksilassila.litematica.printer.utils.minecraft.FluidContainment fluidContainment() { return this.cache.fluidContainment(); }
+
     public void clear() {
         this.cache.clear();
     }
@@ -79,6 +81,10 @@ public final class ScanEngine implements RuntimeComponent {
         this.cache.invalidateChunk(chunkX, chunkZ, minY, minY + level.getHeight() - 1);
     }
 
+    public LocalBlockChanges localChanges() {
+        return this.cache.localChanges();
+    }
+
     public long dirtyVersion() {
         return this.cache.dirtyVersion();
     }
@@ -89,6 +95,10 @@ public final class ScanEngine implements RuntimeComponent {
 
     public DirtyRegionTracker.DirtySnapshot dirtySnapshotAfter(long lastSeenVersion, PrinterBox bounds) {
         return this.cache.dirtySnapshotAfter(lastSeenVersion, bounds);
+    }
+
+    public long reusableVersion(long lastSeenVersion, PrinterBox bounds) {
+        return this.cache.reusableVersion(lastSeenVersion, bounds);
     }
 
     public void resetOwner(String ownerKey) {
@@ -110,6 +120,10 @@ public final class ScanEngine implements RuntimeComponent {
 
     public ScanWorkSlice openWorkSlice(String ownerKey) {
         return this.cache.openWorkSlice(ownerKey);
+    }
+
+    public Predicate<BlockPos> budgetClassification(String ownerKey, Predicate<BlockPos> classify) {
+        return this.cache.budgetClassification(ownerKey, classify);
     }
 
     public ScanCache.ScanMetrics metricsFor(String ownerKey) {

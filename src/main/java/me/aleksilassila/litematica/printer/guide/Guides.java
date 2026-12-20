@@ -58,6 +58,7 @@ public class Guides {
         register(StairGuide::new, StairBlock.class);
 
         // 活板门
+        register(IronTrapdoorDebugGuide::new, TrapDoorBlock.class);
         register(TrapDoorGuide::new, TrapDoorBlock.class);
 
         // 门
@@ -106,6 +107,7 @@ public class Guides {
 
         // 末地烛/避雷针
         register(RodGuide::new, RodBlock.class);
+        register(PointedDripstoneGuide::new, PointedDripstoneBlock.class);
 
         // 漏斗
         register(HopperGuide::new, HopperBlock.class);
@@ -225,6 +227,7 @@ public class Guides {
         // ============================================================
         // 默认指南（最低优先级，兜底所有未被上面接管的方块）
         // ============================================================
+        register(LeavesGuide::new, LeavesBlock.class);
         register(DefaultGuide::new);
     }
 
@@ -245,6 +248,11 @@ public class Guides {
     public final Optional<Action> buildAction(SchematicBlockContext context, Predicate<BlockPos> repairAllowed) {
         DoublePlantRepair.queueLowerResetIfNeeded(context, repairAllowed);
         BlockMatchResult blockMatchResult = BlockMatchResult.compare(context);
+        if (blockMatchResult == BlockMatchResult.WRONG_BLOCK
+                && LeavesGuide.handleNaturalReplacement(context, repairAllowed)) return Optional.empty();
+        // 同向临时叶片要留给上方继续叠放，不能交给含水或普通拆错处理。
+        if (blockMatchResult == BlockMatchResult.WRONG_BLOCK
+                && ClimbingPlantGuide.isStemLeaf(context.requiredState, context.currentState)) return Optional.empty();
         Block requiredBlock = context.requiredState.getBlock();
         List<GuideRegistration> matching = this.registrationsByBlockClass.computeIfAbsent(
                 requiredBlock.getClass(),
@@ -254,6 +262,7 @@ public class Guides {
         );
         for (GuideRegistration registration : matching) {
             Guide guide = registration.create(context);
+            if (guide instanceof LeavesGuide leaves) leaves.setRepairAllowed(repairAllowed);
             if (!guide.canExecute()) {
                 continue;
             }

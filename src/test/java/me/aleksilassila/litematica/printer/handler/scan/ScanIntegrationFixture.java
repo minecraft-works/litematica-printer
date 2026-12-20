@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
+import me.aleksilassila.litematica.printer.testsupport.UnsafeTestAccess;
 import me.aleksilassila.litematica.printer.config.Configs;
 import me.aleksilassila.litematica.printer.core.runtime.RuntimeEpoch;
 import me.aleksilassila.litematica.printer.enums.RadiusShapeType;
@@ -50,9 +51,13 @@ final class ScanIntegrationFixture implements AutoCloseable {
         this.player = allocate(TestPlayer.class);
         set(this.player, "position", Vec3.ZERO);
         // Make admission deterministic; this fixture measures correctness, never wall-clock speed.
+        this.useClock(() -> 0L);
+    }
+
+    void useClock(LongSupplier clock) throws Exception {
         Field budget = ScanCache.class.getDeclaredField("budget");
         budget.setAccessible(true);
-        set(budget.get(this.cache), "nanoClock", (LongSupplier) () -> 0L);
+        set(budget.get(this.cache), "nanoClock", clock);
     }
 
     TestChunk newChunk(int count) throws Exception {
@@ -172,10 +177,8 @@ final class ScanIntegrationFixture implements AutoCloseable {
         throw new NoSuchFieldException(name);
     }
 
-    private static <T> T allocate(Class<T> type) throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return type.cast(((sun.misc.Unsafe) field.get(null)).allocateInstance(type));
+    static <T> T allocate(Class<T> type) throws Exception {
+        return UnsafeTestAccess.allocate(type);
     }
 }
 //#endif

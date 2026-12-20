@@ -4,7 +4,9 @@ package me.aleksilassila.litematica.printer.handler.scan;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
+import me.aleksilassila.litematica.printer.testsupport.UnsafeTestAccess;
 import me.aleksilassila.litematica.printer.config.Configs;
+import me.aleksilassila.litematica.printer.enums.RadiusShapeType;
 import me.aleksilassila.litematica.printer.handler.FeatureModuleBase;
 import me.aleksilassila.litematica.printer.handler.HudStatsManager;
 import me.aleksilassila.litematica.printer.handler.handlers.PrintHandler;
@@ -14,10 +16,13 @@ import me.aleksilassila.litematica.printer.handler.handlers.print.PrintTargetSch
 import me.aleksilassila.litematica.printer.printer.PrinterBox;
 import me.aleksilassila.litematica.printer.runtime.PrinterRuntime;
 import me.aleksilassila.litematica.printer.runtime.RuntimeAccess;
+import me.aleksilassila.litematica.printer.utils.ConfigUtils.InteractionRange;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
@@ -29,6 +34,32 @@ class PrintResidualSupplyTest {
     @BeforeAll static void bootstrap() {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
+    }
+
+    @Test void prefetchAdmitsAnEdgeTargetWhenASubBlockMoveBringsItIntoReach() throws Exception {
+        int previousRange = Configs.Core.WORK_RANGE.getIntegerValue();
+        try (var f = new Fixture(Blocks.STONE.defaultBlockState())) {
+            Configs.Core.ITERATOR_SHAPE.setOptionListValue(RadiusShapeType.SPHERE);
+            Configs.Core.WORK_RANGE.setIntegerValue(6);
+            f.setPlayerX(6.75);
+            f.tick(1);
+            assertTrue(f.positions().isEmpty(), "Cold prefetch cannot admit a target outside the working sphere");
+
+            f.tick(2);
+            f.world.cache.invalidate(TARGET);
+            Method replenish = PrintHandler.class.getDeclaredMethod("stopIteration", boolean.class);
+            replenish.setAccessible(true);
+            replenish.invoke(f.handler, false);
+            assertEquals(0, f.targets.pendingTargetCount(), "A later refill must use the same reach filter");
+
+            long dirty = f.world.engine().dirtyVersion();
+            f.setPlayerX(6.25);
+            f.tick(3);
+            assertEquals(List.of(TARGET), f.positions(), "Crossing the exact reach boundary must reopen the same scan box");
+            assertEquals(dirty, f.world.engine().dirtyVersion(), "The move alone exposes the target");
+        } finally {
+            Configs.Core.WORK_RANGE.setIntegerValue(previousRange);
+        }
     }
 
     @Test void aGuideRejectedForMissingSupportIsReofferedAfterItsNeighbourBecomesReady() throws Exception {
@@ -145,9 +176,7 @@ class PrintResidualSupplyTest {
             positions = handler.getClass().getDeclaredMethod("positions");
             positions.setAccessible(true);
             Configs.Print.PRINT_SORT_TARGETS.setBooleanValue(true);
-            var unsafeField = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-            unsafeField.setAccessible(true);
-            var client = (Minecraft) ((sun.misc.Unsafe) unsafeField.get(null)).allocateInstance(Minecraft.class);
+            var client = UnsafeTestAccess.allocate(Minecraft.class);
             client.level = world.level;
             client.player = world.player;
             stats = new HudStatsManager(client, () -> world.level.tick);
@@ -159,6 +188,13 @@ class PrintResidualSupplyTest {
         void tick(long tick) throws Exception {
             world.tick(tick);
             set(RuntimeAccess.get(), PrinterRuntime.class, "currentTick", tick);
+        }
+
+        void setPlayerX(double x) throws Exception {
+            set(world.player, Entity.class, "position", new Vec3(x, 1.5, 0.5));
+            boolean reachable = InteractionRange.current(world.player).contains(
+                    TARGET, world.player.getX(), world.player.getEyeY(), world.player.getZ(), 0);
+            set(handler, handler.getClass(), "unreachable", !reachable);
         }
         @SuppressWarnings("unchecked") List<BlockPos> positions() throws Exception {
             return ScanIntegrationFixture.drain((Iterable<BlockPos>) positions.invoke(handler));

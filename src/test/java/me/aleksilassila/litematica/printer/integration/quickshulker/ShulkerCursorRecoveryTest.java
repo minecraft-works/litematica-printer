@@ -1,5 +1,6 @@
 package me.aleksilassila.litematica.printer.integration.quickshulker;
 
+import me.aleksilassila.litematica.printer.testsupport.UnsafeTestAccess;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import org.junit.jupiter.api.BeforeAll;
@@ -9,20 +10,16 @@ import static org.junit.jupiter.api.Assertions.*;
 class ShulkerCursorRecoveryTest {
     @BeforeAll static void bootstrap() { InventoryRegressionTest.bootstrap(); }
 
-    @Test void latePickupAfterOpenTimeoutIsReturnedOnlyOnceAndWaitsForServer() {
+    @Test void latePickupAfterOpenTimeoutIsReturnedOnlyOnce() {
         var recovery = new ShulkerCursorRecovery();
         var box = new ItemStack(Items.SHULKER_BOX);
         recovery.begin(12, box);
         recovery.fail();
-        assertFalse(recovery.confirmed());
         assertFalse(recovery.shouldReturn(ItemStack.EMPTY, box));
         assertTrue(recovery.shouldReturn(box, ItemStack.EMPTY));
         recovery.markReturnSent();
         assertFalse(recovery.shouldReturn(box, ItemStack.EMPTY));
-        recovery.observe(0, 12, box);
-        assertFalse(recovery.confirmed());
-        recovery.observe(-1, -1, ItemStack.EMPTY);
-        assertTrue(recovery.confirmed());
+        assertTrue(recovery.active());
     }
 
     @Test void resetPreventsReturningItemsFromAnOldWorldOrManualCursor() {
@@ -33,17 +30,6 @@ class ShulkerCursorRecoveryTest {
         assertFalse(recovery.shouldReturn(new ItemStack(Items.DIRT), ItemStack.EMPTY));
         recovery.reset();
         assertFalse(recovery.shouldReturn(box, ItemStack.EMPTY));
-    }
-
-    @Test void inventoryRepliesFromBeforeThePickupCannotConfirmAReturn() {
-        var recovery = new ShulkerCursorRecovery();
-        var box = new ItemStack(Items.SHULKER_BOX);
-        recovery.begin(12, box);
-        recovery.observe(0, 12, box);
-        recovery.observe(-1, -1, ItemStack.EMPTY);
-        recovery.fail();
-        assertFalse(recovery.confirmed());
-        assertTrue(recovery.shouldReturn(box, ItemStack.EMPTY));
     }
 
     @Test void workSwitchResetRetainsCursorOwnershipButChangingServerDiscardsIt() throws Exception {
@@ -75,10 +61,7 @@ class ShulkerCursorRecoveryTest {
         var runtimeField = me.aleksilassila.litematica.printer.runtime.RuntimeAccess.class.getDeclaredField("current");
         runtimeField.setAccessible(true);
         Object previousRuntime = runtimeField.get(null);
-        var unsafeField = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        unsafeField.setAccessible(true);
-        var runtime = (me.aleksilassila.litematica.printer.runtime.PrinterRuntime)
-                ((sun.misc.Unsafe) unsafeField.get(null)).allocateInstance(me.aleksilassila.litematica.printer.runtime.PrinterRuntime.class);
+        var runtime = UnsafeTestAccess.allocate(me.aleksilassila.litematica.printer.runtime.PrinterRuntime.class);
         InventoryRegressionTest.set(runtime, "quickShulkerAdapter", new QuickShulkerAdapter(null));
         try {
             me.aleksilassila.litematica.printer.runtime.RuntimeAccess.install(runtime);

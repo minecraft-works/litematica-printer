@@ -24,6 +24,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 import java.util.EnumSet;
@@ -116,10 +117,19 @@ public final class ActionBroker implements RuntimeComponent, ActionPort {
         return this.activeTicket != null && this.delegate.setWaterSurfacePlacement();
     }
 
+    @Override public boolean setBucketPlacement(BlockState goal) {
+        return this.activeTicket != null && this.delegate.setBucketPlacement(goal);
+    }
+
     public boolean setQueueCompletionListener(@Nullable Consumer<SendResult> completionListener) {
         return this.delegate.setQueueCompletionListener(
                 completionListener == null ? null : result -> completionListener.accept(from(result))
         );
+    }
+
+    @Override
+    public void onQueuedUseItemOnSent(IntConsumer listener) {
+        if (this.activeTicket != null) this.delegate.onQueuedUseItemOnSent(listener);
     }
 
     @Override
@@ -131,6 +141,10 @@ public final class ActionBroker implements RuntimeComponent, ActionPort {
 
     public boolean setExpectedStackPredicate(@Nullable Predicate<ItemStack> expectedStackPredicate) {
         return this.delegate.setExpectedStackPredicate(expectedStackPredicate);
+    }
+
+    @Override public boolean usePassiveItemForAdjustment() {
+        return this.activeTicket != null && this.delegate.usePassiveItemForAdjustment();
     }
 
     public boolean setWarehousePlacement(BlockPos target, int expectedStateId) {

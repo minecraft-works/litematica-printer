@@ -43,6 +43,7 @@ public final class MaterialSelectionFixture implements AutoCloseable {
     private final Object oldRuntime = get(null, RuntimeAccess.class, "current");
     final Minecraft client = allocate(Minecraft.class);
     final Player player = allocate(Player.class);
+    final CountingInventory inventory;
     final PrinterRuntime runtime = allocate(PrinterRuntime.class);
     final List<String> traffic = new ArrayList<>();
     final List<MaterialRequest> requests = new ArrayList<>();
@@ -52,7 +53,8 @@ public final class MaterialSelectionFixture implements AutoCloseable {
 
     public MaterialSelectionFixture() throws Exception {
         var equipment = new PlayerEquipment(player);
-        player.inventory = new Inventory(player, equipment);
+        inventory = new CountingInventory(player, equipment);
+        player.inventory = inventory;
         set(player, net.minecraft.world.entity.player.Player.class, "inventory", player.inventory);
         set(player, net.minecraft.world.entity.player.Player.class, "abilities", new Abilities());
         set(player, net.minecraft.world.entity.LivingEntity.class, "equipment", equipment);
@@ -133,6 +135,19 @@ public final class MaterialSelectionFixture implements AutoCloseable {
         }
     }
 
+    static final class CountingInventory extends Inventory {
+        int backpackReads;
+
+        CountingInventory(Player player, PlayerEquipment equipment) {
+            super(player, equipment);
+        }
+
+        @Override public ItemStack getItem(int slot) {
+            if (slot >= 9 && slot < 36) backpackReads++;
+            return super.getItem(slot);
+        }
+    }
+
     static final class Connection extends CancelledSwapLifecycleTest.Connection {
         List<String> traffic;
         @Override public void send(Packet<?> packet) {
@@ -146,11 +161,13 @@ public final class MaterialSelectionFixture implements AutoCloseable {
 
     static final class GameMode extends MultiPlayerGameMode {
         List<String> traffic;
+        boolean predictSwap;
         GameMode() { super(null, null); }
         @Override public void handleContainerInput(int id, int slot, int button, ContainerInput input,
                                                    net.minecraft.world.entity.player.Player player) {
             if (input != ContainerInput.SWAP) throw new AssertionError("Unexpected input: " + input);
             traffic.add("swap:" + slot + ":" + button);
+            if (predictSwap) player.inventoryMenu.clicked(slot, button, input, player);
         }
         @Override public void handleCreativeModeItemAdd(ItemStack stack, int slot) {
             traffic.add("creative:" + slot);

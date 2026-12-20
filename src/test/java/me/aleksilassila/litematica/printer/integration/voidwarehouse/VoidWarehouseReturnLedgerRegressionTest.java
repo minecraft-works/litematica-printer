@@ -4,6 +4,7 @@ package me.aleksilassila.litematica.printer.integration.voidwarehouse;
 import java.lang.reflect.*;
 import java.nio.file.*;
 import java.util.*;
+import me.aleksilassila.litematica.printer.testsupport.UnsafeTestAccess;
 import me.aleksilassila.litematica.printer.config.Configs;
 import me.aleksilassila.litematica.printer.integration.inventory.*;
 import me.aleksilassila.litematica.printer.printer.action.ActionBroker;
@@ -30,8 +31,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class VoidWarehouseReturnLedgerRegressionTest {
     @BeforeAll static void bootstrap() { VoidWarehouseMaterialConsumersTest.bootstrap(); }
     static <T> T allocate(Class<T> type) throws Exception {
-        var field=sun.misc.Unsafe.class.getDeclaredField("theUnsafe"); field.setAccessible(true);
-        return type.cast(((sun.misc.Unsafe)field.get(null)).allocateInstance(type));
+        return UnsafeTestAccess.allocate(type);
     }
     static void set(Object target, Class<?> type, String name, Object value) throws Exception {
         var field=type.getDeclaredField(name); field.setAccessible(true); field.set(target,value);
@@ -195,6 +195,44 @@ class VoidWarehouseReturnLedgerRegressionTest {
             f.network.status = PrinterTakeResultPayload.EMPTY;
             assertEquals(MaterialReservation.State.AVAILABLE, adapter.status(request).state());
             assertEquals(0, f.controller.pendingCount());
+        }
+    }
+
+    @Test void anUnsentAlternativeCannotBeCountedAsWarehouseDelivery() throws Exception {
+        try (var f = new Fixture()) {
+            var adapter = f.adapter();
+            var items = List.of(Items.STONE, Items.DIRT, Items.COBBLESTONE, Items.SAND, Items.GRAVEL,
+                    Items.DIORITE, Items.GRANITE, Items.ANDESITE, Items.NETHERRACK);
+            var request = new MaterialRequest(1, items, Items.STONE, 1, MaterialRequest.Source.PRINT,
+                    false, null, java.util.Map.of(Items.DIRT, 6));
+            set(f.player, net.minecraft.world.entity.LivingEntity.class, "equipment", new EntityEquipment());
+            f.player.inv.setItem(10, new ItemStack(Items.DIRT, 5));
+            assertEquals(MaterialReservation.State.PENDING, adapter.request(request).state());
+            f.player.inv.setItem(11, new ItemStack(Items.NETHERRACK, 4));
+            f.network.status = PrinterTakeResultPayload.OK;
+            assertEquals(MaterialReservation.State.PENDING, adapter.status(request).state());
+            assertEquals(0, f.controller.pendingCount());
+
+            f.player.inv.setItem(10, new ItemStack(Items.DIRT, 6));
+            assertSame(Items.DIRT, adapter.status(request).selectedItem());
+            assertEquals(1, f.controller.pendingCount(), "Only the extra unit of the sent candidate can be returned");
+        }
+    }
+
+    @Test void partialReceiptUsesTheSentInventoryBaselineWithoutClaimingStock() throws Exception {
+        try (var f = new Fixture()) {
+            var adapter = f.adapter();
+            var request = MaterialRequest.single(1, Items.PISTON, 3, MaterialRequest.Source.BEDROCK);
+            f.player.inv.setItem(10, new ItemStack(Items.PISTON));
+            assertEquals(MaterialReservation.State.PENDING, adapter.request(request).state());
+            f.network.status = PrinterTakeResultPayload.OK;
+            assertEquals(MaterialReservation.State.PENDING, adapter.status(request).state(),
+                    "The pre-existing piston is not a delivery");
+
+            f.player.inv.setItem(10, new ItemStack(Items.PISTON, 2));
+            assertEquals(MaterialReservation.State.UNAVAILABLE, adapter.status(request).state());
+            assertEquals(0, f.controller.pendingCount());
+            assertFalse(f.broker.isResourceHeld(ResourceLease.INVENTORY));
         }
     }
 

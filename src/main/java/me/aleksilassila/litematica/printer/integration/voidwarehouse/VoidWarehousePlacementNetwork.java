@@ -1,5 +1,6 @@
 package me.aleksilassila.litematica.printer.integration.voidwarehouse;
 
+import me.aleksilassila.litematica.printer.PrinterDebug;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.level.block.state.BlockState;
@@ -24,35 +25,26 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.level.GameType;
-import net.minecraft.world.level.block.BedBlock;
-import net.minecraft.world.level.block.DoorBlock;
-import net.minecraft.world.level.block.DoublePlantBlock;
-import net.minecraft.world.level.block.ShulkerBoxBlock;
 import net.minecraft.world.level.block.state.properties.Property;
 
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.ArrayList;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
 import org.jetbrains.annotations.Nullable;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /** Direct warehouse placement has no inventory mutation or client block prediction. */
 public final class VoidWarehousePlacementNetwork {
     private VoidWarehousePlacementNetwork() { }
 
     private static final VoidWarehousePlacementState<BlockPos> STATE = new VoidWarehousePlacementState<>();
-    private static final VoidWarehousePlacementDiagnostics DIAGNOSTICS = new VoidWarehousePlacementDiagnostics();
+    private static final VoidWarehousePlacementDiagnostics DIAGNOSTICS = PrinterDebug.ENABLED ? new VoidWarehousePlacementDiagnostics() : null;
     private static boolean initialized;
     private static Object connection;
     private static Object world;
     private static long tick;
-    private static final Logger LOGGER = LoggerFactory.getLogger("litematica-printer/warehouse-place");
-    private static final Map<String, Long> TRACE_TIMES = new LinkedHashMap<>();
     private static String lastCapabilities;
 
     public static void init() {
@@ -85,7 +77,7 @@ public final class VoidWarehousePlacementNetwork {
         tick++;
         if (!ensureSession()) return;
         STATE.tick(tick);
-        logSummary();
+        if (PrinterDebug.ENABLED) logSummary();
         publishMaterialAvailabilityChange();
         int nonce = STATE.beginHello(tick);
         if (nonce == 0) return;
@@ -103,12 +95,7 @@ public final class VoidWarehousePlacementNetwork {
 
     /** The state channel advertises the server's optional Servux placement bridge. */
     public static boolean isStatePlacementSupported() {
-        if (!isAvailable()) return false;
-        try {
-            return ClientPlayNetworking.canSend(PrinterPlaceStatePayload.TYPE);
-        } catch (RuntimeException disconnected) {
-            return false;
-        }
+        return isAvailable() && hasStateChannel();
     }
 
     /** Hold eligible inventory placement while this world's first capability answer is unknown. */
@@ -118,24 +105,11 @@ public final class VoidWarehousePlacementNetwork {
 
     /** Material eligibility is separate from temporary target, traffic and capacity limits. */
     public static boolean isMaterialAvailable(Item[] candidates) {
-        return !STATE.eligibleCandidates(candidateIds(candidates), tick).isEmpty();
+        return STATE.hasEligibleCandidate(candidateIds(candidates), tick);
     }
 
-    public static boolean canRequest(Item[] candidates, BlockPos target) {
-        return canRequest(candidates, target, 0);
-    }
-
-    public static boolean canRequest(Item[] candidates, BlockPos target, int rejectedIceNonce) {
-        return isAvailable() && STATE.canRequest(candidateIds(candidates), target, tick, rejectedIceNonce);
-    }
-
-    /** Temporary target rejection pauses direct placement without authorizing inventory restocking. */
-    public static boolean isTargetAvailable(BlockPos target) {
-        return isTargetAvailable(target, 0);
-    }
-
-    public static boolean isTargetAvailable(BlockPos target, int rejectedIceNonce) {
-        return STATE.isTargetAvailable(target, tick, rejectedIceNonce);
+    public static VoidWarehousePlacementPolicy.Route route(Item[] candidates, BlockPos target, int rejectedIceNonce) {
+        return STATE.route(candidateIds(candidates), target, tick, rejectedIceNonce);
     }
 
     /** target is the position that will change; hit is the vanilla support-block click. */
@@ -153,9 +127,10 @@ public final class VoidWarehousePlacementNetwork {
         try {
             String dimensionId = Minecraft.getInstance().level.dimension().identifier().toString();
             ClientPlayNetworking.send(new PrinterPlacePayload(nonce, ids, immutableTarget, hit, expectedStateId, dimensionId));
-            DIAGNOSTICS.recordSent(tick);
-            trace("request", ids, immutableTarget, "mode=ordinary clicked=" + hit.getBlockPos().toShortString()
-                    + " face=" + hit.getDirection());
+            if (PrinterDebug.ENABLED) {
+                DIAGNOSTICS.recordSent(tick);
+                if (PrinterDebug.WAREHOUSE_SEND.sample()) PrinterDebug.log("warehouse place nonce={} mode=ordinary pos={} items={}", nonce, immutableTarget, ids);
+            }
             return true;
         } catch (RuntimeException disconnected) {
             STATE.cancel(nonce);
@@ -187,11 +162,10 @@ public final class VoidWarehousePlacementNetwork {
                     client.player.getEyePosition(), client.player.blockInteractionRange() + 1.0);
             var placement = new PrinterPlacePayload(nonce, plan.candidates(), immutableTarget, reachableHit, expectedStateId, dimensionId);
             ClientPlayNetworking.send(new PrinterPlaceStatePayload(placement, plan.blockId(), plan.properties()));
-            DIAGNOSTICS.recordSent(tick);
-            trace("request", plan.candidates(), immutableTarget, "mode=state block=" + plan.blockId()
-                    + " properties=" + plan.properties() + " clicked=" + reachableHit.getBlockPos().toShortString()
-                    + " face=" + reachableHit.getDirection() + " hit=" + reachableHit.getLocation()
-                    + " adjusted=" + (reachableHit != physicalHit));
+            if (PrinterDebug.ENABLED) {
+                DIAGNOSTICS.recordSent(tick);
+                if (PrinterDebug.WAREHOUSE_SEND.sample()) PrinterDebug.log("warehouse place nonce={} mode=state pos={} block={}", nonce, immutableTarget, plan.blockId());
+            }
             return true;
         } catch (RuntimeException failed) {
             STATE.cancel(nonce);
@@ -243,36 +217,20 @@ public final class VoidWarehousePlacementNetwork {
     /** Logs the actual legacy route, including unsupported items, without changing that route. */
     public static void recordInventoryFallback(Item[] candidates, BlockPos target, String actionType,
                                               boolean eligible, boolean precisionRequired) {
-        if (!Configs.Special.VOID_WAREHOUSE_DIRECT_PLACE.getBooleanValue()) return;
-        List<String> ids = new ArrayList<>();
-        List<String> types = new ArrayList<>();
-        if (candidates != null) for (Item item : candidates) {
-            if (item == null) continue;
-            ids.add(String.valueOf(VoidWarehouseMaterialIds.idOfItem(item)));
-            types.add(item.getClass().getSimpleName());
-        }
+        if (!PrinterDebug.WAREHOUSE_FALLBACK.sample()) return;
         boolean channels = hasChannels();
         boolean stateChannel = hasStateChannel();
         String reason = !eligible ? "unsupported-action-or-item"
                 : !channels ? "direct-channel-missing"
                 : !STATE.isEnabled() ? "rule-disabled-or-negotiation-timeout"
                 : precisionRequired && !stateChannel ? "servux-state-channel-missing" : "inventory-route";
-        trace("inventory:" + reason, ids, target, "action=" + actionType + " itemTypes=" + types
-                + " enabled=" + STATE.isEnabled() + " directChannel=" + channels + " stateChannel=" + stateChannel);
+        PrinterDebug.log("warehouse fallback reason={} pos={} action={} item={}", reason, target, actionType,
+                candidates == null || candidates.length == 0 ? null : candidates[0]);
     }
 
     private static boolean hasStateChannel() {
         try { return ClientPlayNetworking.canSend(PrinterPlaceStatePayload.TYPE); }
         catch (RuntimeException disconnected) { return false; }
-    }
-
-    private static void trace(String event, List<String> items, BlockPos target, String detail) {
-        String key = event + ':' + items;
-        Long previous = TRACE_TIMES.get(key);
-        if (previous != null && tick - previous < 200) return;
-        if (previous == null && TRACE_TIMES.size() >= 128) TRACE_TIMES.remove(TRACE_TIMES.keySet().iterator().next());
-        TRACE_TIMES.put(key, tick);
-        LOGGER.info("[WarehouseDirectPlace] {} items={} target={} {}", event, items, target, detail);
     }
 
     private static String statusName(int status) {
@@ -310,11 +268,7 @@ public final class VoidWarehousePlacementNetwork {
         if (candidates == null) return List.of();
         var ids = new LinkedHashSet<String>();
         for (Item item : candidates) {
-            if (item == null || item.getClass() != BlockItem.class
-                    || ((BlockItem) item).getBlock() instanceof ShulkerBoxBlock
-                    || ((BlockItem) item).getBlock() instanceof BedBlock
-                    || ((BlockItem) item).getBlock() instanceof DoorBlock
-                    || ((BlockItem) item).getBlock() instanceof DoublePlantBlock) continue;
+            if (!VoidWarehousePlacementPolicy.supportsItem(item)) continue;
             String id = VoidWarehouseMaterialIds.idOfItem(item);
             if (id != null) ids.add(id);
             if (ids.size() >= PrinterPlacePayload.MAX_CANDIDATES) break;
@@ -332,7 +286,7 @@ public final class VoidWarehousePlacementNetwork {
         }
         if (connection != client.getConnection() || world != client.level) {
             STATE.reset();
-            DIAGNOSTICS.reset(tick);
+            if (PrinterDebug.ENABLED) DIAGNOSTICS.reset(tick);
             connection = client.getConnection();
             world = client.level;
         }
@@ -358,10 +312,12 @@ public final class VoidWarehousePlacementNetwork {
     private static void receiveHello(PrinterPlaceHelloResultPayload payload, ClientPlayNetworking.Context context) {
         if (isCurrentReceiver(context)) {
             STATE.receiveHello(payload.nonce(), payload.enabled(), tick);
-            String capabilities = "enabled=" + STATE.isEnabled() + " stateChannel=" + hasStateChannel();
-            if (!capabilities.equals(lastCapabilities)) {
-                LOGGER.info("[WarehouseDirectPlace] capabilities {}", capabilities);
-                lastCapabilities = capabilities;
+            if (PrinterDebug.ENABLED) {
+                String capabilities = "enabled=" + STATE.isEnabled() + " stateChannel=" + hasStateChannel();
+                if (!capabilities.equals(lastCapabilities)) {
+                    PrinterDebug.log("warehouse capabilities {}", capabilities);
+                    lastCapabilities = capabilities;
+                }
             }
             publishMaterialAvailabilityChange();
         }
@@ -376,10 +332,12 @@ public final class VoidWarehousePlacementNetwork {
     static void handleResult(PrinterPlaceResultPayload payload, ClientLevel level) {
         STATE.tick(tick);
         var request = STATE.pendingRequest(payload.nonce());
-        if (request != null) {
+        if (PrinterDebug.ENABLED && request != null) {
             DIAGNOSTICS.recordResult(payload.status(), request.sentAt, tick);
-            trace("result:" + statusName(payload.status()), request.candidates, request.target,
-                    "nonce=" + payload.nonce());
+            if (payload.status() != PrinterPlaceResultPayload.OK && PrinterDebug.WAREHOUSE_RESULT.sample()) {
+                PrinterDebug.log("warehouse place result={} nonce={} pos={} items={} waitedTicks={}",
+                        statusName(payload.status()), payload.nonce(), request.target, request.candidates, tick - request.sentAt);
+            }
         }
         STATE.receiveResult(payload.nonce(), payload.status(), tick);
         if (request != null && payload.status() == PrinterPlaceResultPayload.OK) {
@@ -395,7 +353,7 @@ public final class VoidWarehousePlacementNetwork {
     private static void logSummary() {
         var summary = DIAGNOSTICS.poll(tick, STATE.pendingCount());
         if (summary == null) return;
-        LOGGER.info("[WarehouseDirectPlace] summary ticks={} sent={} OK={} REJECTED={} STALE={} THROTTLED={} EMPTY={} other={} pending={} averageResponseTicks={} maxResponseTicks={}",
+        PrinterDebug.log("warehouse summary ticks={} sent={} OK={} REJECTED={} STALE={} THROTTLED={} EMPTY={} other={} pending={} averageResponseTicks={} maxResponseTicks={}",
                 summary.ticks(), summary.sent(), summary.ok(), summary.rejected(), summary.stale(),
                 summary.throttled(), summary.empty(), summary.other(), summary.pending(),
                 summary.averageResponseTicks(), summary.maxResponseTicks());
@@ -409,11 +367,10 @@ public final class VoidWarehousePlacementNetwork {
 
     private static void reset() {
         if (connection != null || world != null) {
-            TRACE_TIMES.clear();
             lastCapabilities = null;
         }
         STATE.reset();
-        DIAGNOSTICS.reset(tick);
+        if (PrinterDebug.ENABLED) DIAGNOSTICS.reset(tick);
         connection = null;
         world = null;
     }

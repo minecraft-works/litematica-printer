@@ -5,8 +5,10 @@ import me.aleksilassila.litematica.printer.guide.Guide;
 import me.aleksilassila.litematica.printer.guide.Result;
 import me.aleksilassila.litematica.printer.printer.SchematicBlockContext;
 import me.aleksilassila.litematica.printer.printer.action.Action;
-import me.aleksilassila.litematica.printer.printer.PrinterUtils;
 import net.minecraft.core.Direction;
+import net.minecraft.world.level.block.MultifaceBlock;
+import net.minecraft.world.level.block.VineBlock;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * 藤蔓/发光地衣
@@ -19,25 +21,33 @@ public class VineGuide extends Guide {
 
     @Override
     protected Result onBuildActionMissingBlock(BlockMatchResult state) {
-        for (Direction direction : Direction.values()) {
-            if (direction == Direction.DOWN && requiredBlock instanceof net.minecraft.world.level.block.VineBlock) continue;
-            Object value = PrinterUtils.getPropertyByName(requiredState, direction.name());
-            if (value instanceof Boolean && (Boolean) value) {
-                return Result.success(new Action().setSides(direction));
-            }
-        }
-        return Result.SKIP;
+        return placeOnAttachedFace(false);
     }
 
     @Override
     protected Result onBuildActionWrongState(BlockMatchResult state) {
+        return placeOnAttachedFace(true);
+    }
+
+    private Result placeOnAttachedFace(boolean extending) {
+        Action action = null;
         for (Direction direction : Direction.values()) {
-            if (direction == Direction.DOWN && requiredBlock instanceof net.minecraft.world.level.block.VineBlock) continue;
-            Object value = PrinterUtils.getPropertyByName(requiredState, direction.name());
-            if (value instanceof Boolean && (Boolean) value) {
-                return Result.success(new Action().setSides(direction).setLookDirection(direction));
+            if (!MultifaceBlock.hasFace(requiredState, direction)
+                    || extending && MultifaceBlock.hasFace(currentState, direction)) continue;
+            if (!MultifaceBlock.canAttachTo(level, blockPos, direction)) {
+                // 悬挂藤蔓也可以沿上方已有的同一面向下延伸。
+                if (!(requiredBlock instanceof VineBlock) || !direction.getAxis().isHorizontal()) continue;
+                var above = level.getBlockState(blockPos.above());
+                if (!above.is(requiredBlock) || !MultifaceBlock.hasFace(above, direction)) continue;
+            }
+            if (action == null) {
+                action = new Action().setSides(direction);
+                if (!action.clicksSupportBlock()) return Result.success(action.setLookDirection(direction));
+                action.setShift();
+            } else {
+                action.getSides().put(direction, Vec3.ZERO);
             }
         }
-        return Result.SKIP;
+        return action == null ? Result.SKIP : Result.success(action);
     }
 }

@@ -1,73 +1,58 @@
 package me.aleksilassila.litematica.printer.handler.handlers;
 
-import me.aleksilassila.litematica.printer.integration.inventory.MaterialRequest;
+import com.google.common.collect.Iterables;
+import me.aleksilassila.litematica.printer.integration.quickshulker.CarriedShulkerStock;
 import me.aleksilassila.litematica.printer.config.Configs;
-import me.aleksilassila.litematica.printer.feature.mine.MinePlanner;
+import me.aleksilassila.litematica.printer.core.action.ResourceLease;
 import me.aleksilassila.litematica.printer.enums.ExcavateListMode;
 import me.aleksilassila.litematica.printer.enums.PrintModeType;
-import me.aleksilassila.litematica.printer.handler.FeatureModuleBase;
-import me.aleksilassila.litematica.printer.handler.HudStatsManager;
-import me.aleksilassila.litematica.printer.handler.HudStatus;
 import me.aleksilassila.litematica.printer.handler.TickContext;
 import me.aleksilassila.litematica.printer.core.runtime.RuntimeEvent;
 import me.aleksilassila.litematica.printer.handler.scan.ScanIntent;
 import me.aleksilassila.litematica.printer.handler.scan.ScanWorkSlice;
-import me.aleksilassila.litematica.printer.mixin_extension.BlockBreakResult;
 import me.aleksilassila.litematica.printer.interaction.MiningInteractionPort;
-import me.aleksilassila.litematica.printer.interfaces.Implementation;
 import me.aleksilassila.litematica.printer.printer.PrinterBox;
-import me.aleksilassila.litematica.printer.printer.PlayerLook;
-import me.aleksilassila.litematica.printer.printer.PrinterUtils;
-import me.aleksilassila.litematica.printer.printer.action.ActionPort;
 import me.aleksilassila.litematica.printer.utils.ConfigUtils;
 import me.aleksilassila.litematica.printer.utils.InteractionUtils;
-import me.aleksilassila.litematica.printer.utils.InventoryUtils;
-import me.aleksilassila.litematica.printer.utils.RegistryFilterResolver;
 import me.aleksilassila.litematica.printer.integration.tweakeroo.TweakerooAdapter;
-import me.aleksilassila.litematica.printer.utils.minecraft.BlockUtils;
 import me.aleksilassila.litematica.printer.utils.minecraft.PlayerUtils;
 import me.aleksilassila.litematica.printer.runtime.PrinterRuntime;
 import me.aleksilassila.litematica.printer.runtime.RuntimeAccess;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
 import net.minecraft.world.item.Item;
-import net.minecraft.world.item.BlockItem;
-import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.ArrayList;
 import java.util.List;
-import java.util.HashSet;
 import java.util.Iterator;
-import java.util.LinkedHashSet;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
-import java.util.stream.Stream;
-import java.util.stream.IntStream;
-import java.util.stream.StreamSupport;
 
-
-public class MineHandler extends FeatureModuleBase {
+public class MineHandler extends IterationHandler {
     public static final String NAME = "mine";
-    private final MineBreakExecutor analyzer;
+    static final String DESTROY_HAND_OWNER = "mine_destroy";
+    final MineBreakExecutor analyzer;
     private final TweakerooAdapter tweakeroo;
-    private final MineToolSession toolSession;
-    private final MineCandidateQueue candidates = new MineCandidateQueue();
-    private final TrenchFillState trenchFill = new TrenchFillState();
-    private List<String> trenchFillFilters;
-    private Item[] trenchFillItems = new Item[0];
-    private boolean trenchSupportBlockedThisTick;
-    private boolean resumingMineBatch;
+    final MineToolSession toolSession;
+    final MineCandidateQueue candidates = new MineCandidateQueue();
+    final TrenchFillState trenchFill = new TrenchFillState();
+    final CarriedShulkerStock trenchBoxes = new CarriedShulkerStock();
+    List<String> trenchFillFilters;
+    Item[] trenchFillItems = new Item[0];
+    boolean trenchFillStopped;
+    private long lastTrenchMineTick = Long.MIN_VALUE;
+    private boolean waitingForMineInterval;
+    boolean madeMiningProgress;
+    boolean resumingMineBatch;
     @Nullable private Integer observedEligibilityConfigHash;
     @Nullable
-    private BlockPos activeMinePos;
+    BlockPos activeMinePos;
+    boolean destroyHandReserved;
+    private boolean releasedDestroyHandThisTick;
 
     public MineHandler(PrinterRuntime runtime) {
-        super(runtime, NAME, PrintModeType.MINE, Configs.Core.MINE, Configs.Mine.MINE_SELECTION_TYPE, true);
+        super(runtime, NAME, PrintModeType.MINE, Configs.Core.MINE, Configs.Mine.MINE_SELECTION_TYPE);
         this.tweakeroo = runtime.tweakeroo();
         this.toolSession = new MineToolSession(this.tweakeroo);
         this.analyzer = new MineBreakExecutor(runtime.client(), this.tweakeroo);
@@ -82,14 +67,17 @@ public class MineHandler extends FeatureModuleBase {
 
     @Override
     public void tick(TickContext context) {
+        this.madeMiningProgress = false;
         if (!ConfigUtils.isEnable() || !ConfigUtils.isMineMode()) {
             this.analyzer.reset();
-            this.activeMinePos = null;
+            MineToolDispatch.setActiveMineTarget(this, null);
             this.toolSession.reset();
             this.trenchFill.clear();
         }
         super.tick(context);
     }
+
+    public boolean madeMiningProgress() { return this.madeMiningProgress; }
 
     public boolean shouldKeepMiningOnIdleInput() {
         return ConfigUtils.isEnable() && ConfigUtils.isMineMode() && this.activeMinePos != null
@@ -105,7 +93,7 @@ public class MineHandler extends FeatureModuleBase {
                             this.activeMinePos, this.level.getBlockState(this.activeMinePos), port.destroyingItem()));
     }
 
-    private boolean mineRestriction(BlockState blockState) {
+    boolean mineRestriction(BlockState blockState) {
         if (Configs.Mine.EXCAVATE_LIMITER.getOptionListValue().equals(ExcavateListMode.TWEAKEROO)) {
             return this.tweakeroo.allowsBreak(blockState);
         }
@@ -114,7 +102,8 @@ public class MineHandler extends FeatureModuleBase {
 
     @Override
     protected int getTickInterval() {
-        return Configs.Break.BREAK_INTERVAL.getIntegerValue();
+        // Trench discovery and filling also run between the mining turns.
+        return Configs.Mine.MINE_TRENCH_MODE.getBooleanValue() ? 0 : Configs.Break.BREAK_INTERVAL.getIntegerValue();
     }
 
     @Override
@@ -131,28 +120,32 @@ public class MineHandler extends FeatureModuleBase {
     protected Iterable<BlockPos> getIterationPositions(PrinterBox playerInteractionBox) {
         this.resumingMineBatch = !this.candidates.isEmpty();
         if (this.hasTrenchWork()) {
-            if (this.trenchFill.hasBreakTargets()) {
-                List<BlockPos> breakTargets = this.trenchFill.readyBreakTargets(
-                        pos -> this.canReachTrenchTarget(pos) && this.canBreakTrenchTarget(pos));
-                if (!breakTargets.isEmpty()) return breakTargets;
-            }
-            List<BlockPos> fillPositions = this.trenchFill.readyFillTargets(
-                    this.level.getGameTime(), pos -> this.isFluid(this.level.getBlockState(pos)),
-                    this::canReachTrenchTarget);
-            if (!fillPositions.isEmpty()) {
-                Iterable<BlockPos> minePositions = this.candidates.isEmpty()
-                        ? this.getMineScanPositions(playerInteractionBox)
-                        : List.of();
-                return () -> Stream.concat(
-                        fillPositions.stream(),
-                        StreamSupport.stream(minePositions.spliterator(), false)
-                ).iterator();
+            long now = this.level.getGameTime();
+            if (TrenchFillExecutor.canSendTrenchFill(this, now)) {
+                List<BlockPos> fillPositions = this.trenchFill.readyFillTargets(
+                        now, pos -> this.isFluid(this.level.getBlockState(pos)), this::canReachTrenchTarget);
+                if (!fillPositions.isEmpty()) {
+                    return Iterables.concat(
+                            () -> fillPositions.stream().takeWhile(pos -> TrenchFillExecutor.canSendTrenchFill(this, now)).iterator(),
+                            () -> this.minePositions(playerInteractionBox).iterator());
+                }
             }
         }
-        if (!this.candidates.isEmpty()) {
-            return List.of();
+        return this.minePositions(playerInteractionBox);
+    }
+
+    private Iterable<BlockPos> minePositions(PrinterBox playerInteractionBox) {
+        if (this.waitingForMineInterval) return List.of();
+        if (this.hasTrenchWork() && this.trenchFill.hasBreakTargets()) {
+            List<BlockPos> breakTargets = this.trenchFill.readyBreakTargets(this.level.getGameTime(),
+                    pos -> this.canReachTrenchTarget(pos) && TrenchDiscovery.canBreakTrenchTarget(this, pos));
+            if (!breakTargets.isEmpty()) {
+                return this.candidates.isEmpty()
+                        ? Iterables.concat(breakTargets, () -> this.getMineScanPositions(playerInteractionBox).iterator())
+                        : breakTargets;
+            }
         }
-        return this.getMineScanPositions(playerInteractionBox);
+        return this.candidates.isEmpty() ? this.getMineScanPositions(playerInteractionBox) : List.of();
     }
 
     @Override
@@ -171,7 +164,7 @@ public class MineHandler extends FeatureModuleBase {
         }
         Predicate<BlockPos> selectionPredicate = this.createSelectionRangePredicate();
         Predicate<BlockPos> reachPredicate = this.createScanReachPredicate();
-        
+
         return this.scanEngine.iterable(
                 NAME,
                 scanSourceBoxes,
@@ -180,7 +173,7 @@ public class MineHandler extends FeatureModuleBase {
                 this.player,
                 this.getScanGuardLimit(),
                 ScanIntent.MINE,
-                pos -> this.getMineCandidateState(pos, false) != null,
+                pos -> MineToolDispatch.getMineCandidateState(this, pos, false) != null,
                 pos -> reachPredicate.test(pos) && selectionPredicate.test(pos)
         );
     }
@@ -190,7 +183,7 @@ public class MineHandler extends FeatureModuleBase {
         if (this.hasTrenchWork()) {
             BlockPos trench = this.trenchFill.peekPriorityTarget(this.level.getGameTime(),
                     pos -> this.canReachTrenchTarget(pos) && (!this.trenchFill.hasBreakTarget(pos)
-                            || this.canBreakTrenchTarget(pos)));
+                            || TrenchDiscovery.canBreakTrenchTarget(this, pos)));
             if (trench != null) return trench;
         }
         BlockPos next = null;
@@ -203,7 +196,7 @@ public class MineHandler extends FeatureModuleBase {
 
     @Override protected boolean isPreviewPositionAllowed(BlockPos pos) {
         return super.isPreviewPositionAllowed(pos) || this.hasTrenchWork()
-                && this.trenchFill.retains(pos) && this.isWithinTrenchScope(pos) && this.canReachTrenchTarget(pos);
+                && this.trenchFill.retains(pos) && TrenchDiscovery.isWithinTrenchScope(this, pos) && this.canReachTrenchTarget(pos);
     }
 
     @Override
@@ -215,12 +208,27 @@ public class MineHandler extends FeatureModuleBase {
             this.requestFullScan();
         }
         this.observedEligibilityConfigHash = eligibilityConfigHash;
-        this.trenchSupportBlockedThisTick = false;
+        long now = this.level.getGameTime();
+        this.trenchFillStopped = false;
+        this.waitingForMineInterval = !this.beginMineTurn(now);
         this.toolSession.beginTick();
-        this.candidates.removeIf(pos -> !this.isInSelectionRange(pos));
-        this.trenchFill.beginTick(this.level.getGameTime());
+        if (!this.waitingForMineInterval) this.candidates.removeIf(pos -> !this.isInSelectionRange(pos));
+        this.trenchFill.beginTick(now);
         this.refreshTrenchFillTargets();
+        boolean hadDestroyHand = this.destroyHandReserved;
         this.continueActiveMineTarget();
+        this.releasedDestroyHandThisTick = hadDestroyHand && !this.destroyHandReserved;
+    }
+
+    private boolean beginMineTurn(long now) {
+        if (!Configs.Mine.MINE_TRENCH_MODE.getBooleanValue()) {
+            this.lastTrenchMineTick = Long.MIN_VALUE;
+            return true;
+        }
+        int interval = Configs.Break.BREAK_INTERVAL.getIntegerValue();
+        if (this.lastTrenchMineTick != Long.MIN_VALUE && now - this.lastTrenchMineTick < interval) return false;
+        this.lastTrenchMineTick = now;
+        return true;
     }
 
     private int getEligibilityConfigHash() {
@@ -253,11 +261,15 @@ public class MineHandler extends FeatureModuleBase {
     protected void onRuntimeReset() {
         this.scanEngine.resetOwner("trench");
         this.candidates.clear();
-        this.activeMinePos = null;
+        MineToolDispatch.setActiveMineTarget(this, null);
+        this.releasedDestroyHandThisTick = false;
         this.trenchFill.clear();
         this.trenchFillFilters = null;
         this.trenchFillItems = new Item[0];
-        this.trenchSupportBlockedThisTick = false;
+        this.trenchFillStopped = false;
+        this.lastTrenchMineTick = Long.MIN_VALUE;
+        this.waitingForMineInterval = false;
+        this.madeMiningProgress = false;
         this.observedEligibilityConfigHash = null;
         this.analyzer.reset();
         this.toolSession.reset();
@@ -267,12 +279,13 @@ public class MineHandler extends FeatureModuleBase {
     protected void onInventoryAvailabilityChanged() {
         super.onInventoryAvailabilityChanged();
         this.scanEngine.resetOwner("trench");
-        this.trenchFill.onMaterialsAvailable();
+        this.trenchFill.onInventoryAvailable();
     }
 
     @Override
     protected boolean canIterate() {
-        return this.activeMinePos == null && !InteractionUtils.getRuntime().hasActiveDestroyTarget();
+        return !this.releasedDestroyHandThisTick && this.activeMinePos == null
+                && !InteractionUtils.getRuntime().hasActiveDestroyTarget();
     }
 
     @Override
@@ -298,24 +311,24 @@ public class MineHandler extends FeatureModuleBase {
                     && this.isFluid(this.level.getBlockState(pos));
         }
         if (this.hasTrenchWork() && this.trenchFill.hasBreakTarget(pos)) {
-            return this.level != null && this.isTrenchBreakTarget(pos, this.level.getBlockState(pos));
+            return this.level != null && this.trenchFill.canAttempt(pos, this.level.getGameTime())
+                    && TrenchDiscovery.isTrenchBreakTarget(this, pos, this.level.getBlockState(pos));
         }
-        return this.getMineCandidateState(pos, true) != null;
+        return MineToolDispatch.getMineCandidateState(this, pos, true) != null;
     }
 
     @Override
     protected void executeIteration(BlockPos blockPos, AtomicReference<Boolean> skipIteration) {
         if (this.hasTrenchWork() && this.trenchFill.hasFillTarget(blockPos)) {
             this.executeTrenchFill(blockPos, skipIteration);
+            if (skipIteration.get()) {
+                this.trenchFillStopped = true;
+                skipIteration.set(TrenchFillExecutor.trenchHandBusy(this));
+            }
             return;
         }
         if (this.hasTrenchWork() && this.trenchFill.hasBreakTarget(blockPos)) {
-            this.executeTrenchBreak(blockPos, skipIteration);
-            return;
-        }
-        if (this.trenchSupportBlockedThisTick) {
-            this.setIterationConsumedEffectiveExecution(false);
-            skipIteration.set(true);
+            TrenchDiscovery.executeTrenchBreak(this, blockPos, skipIteration);
             return;
         }
         this.candidates.add(blockPos);
@@ -329,200 +342,20 @@ public class MineHandler extends FeatureModuleBase {
 
     @Override
     protected void stopIteration(boolean interrupt, @Nullable ScanWorkSlice work, long actionNanos) {
-        if (this.trenchSupportBlockedThisTick || this.actionBroker.isWaitingForLook()
-                || this.activeMinePos != null || this.candidates.isEmpty() || !this.toolSession.hasInstantBudget()) {
+        if (this.waitingForMineInterval || this.activeMinePos != null || this.candidates.isEmpty()
+                || !this.toolSession.hasInstantBudget() || this.actionBroker.isResourceHeld(ResourceLease.MAIN_HAND)
+                || this.trenchFillStopped && TrenchFillExecutor.trenchHandBusy(this)) {
             return;
         }
-        this.executeToolSession(this.refreshCandidateTargets(work, actionNanos));
+        MineToolDispatch.executeToolSession(this, work, actionNanos);
     }
 
     private Iterator<MineBreakExecutor.Target> refreshCandidateTargets(@Nullable ScanWorkSlice work, long actionNanos) {
-        // New coordinates already paid the runner's candidate quota. For a retained batch,
-        // reserve its first live recheck before copying or sorting anything.
-        if (this.resumingMineBatch && work != null && !work.tryAdvance()) return java.util.Collections.emptyIterator();
-        var positions = this.candidates.snapshot();
-        positions.sort(this.scanEngine.targetComparator(NAME));
-        this.analyzer.beginBatch();
-        return IntStream.range(0, positions.size())
-                .takeWhile(index -> index == 0 || work == null
-                        || !work.isTimeExceeded(actionNanos + this.additionalIterationActionNanos())
-                        && (!this.resumingMineBatch || work.tryAdvance()))
-                .mapToObj(index -> this.refreshCandidate(positions.get(index)))
-                .filter(java.util.Objects::nonNull).iterator();
-    }
-
-    @Nullable
-    private MineBreakExecutor.Target refreshCandidate(BlockPos pos) {
-        BlockState state = this.isInSelectionRange(pos) ? this.getMineCandidateState(pos, true) : null;
-        MineBreakExecutor.Target target = state == null ? null : this.analyzer.analyze(pos, state);
-        if (target == null) this.candidates.remove(pos);
-        return target;
+        return MineToolDispatch.refreshCandidateTargets(this, work, actionNanos);
     }
 
     private void continueActiveMineTarget() {
-        BlockPos pos = this.activeMinePos;
-        if (pos == null) {
-            return;
-        }
-        if (!this.canContinueActiveMineTarget(pos)) {
-            // Cancel only this Mine target; another caller may now own the native session.
-            if (this.gameMode instanceof MiningInteractionPort port
-                    && port.isDestroying() && pos.equals(port.destroyPos())) {
-                this.gameMode.stopDestroyBlock();
-            }
-            this.activeMinePos = null;
-            this.removeCandidate(pos);
-            this.toolSession.reset();
-            return;
-        }
-        BlockBreakResult result = InteractionUtils.getRuntime().continueDestroyBlockForMine(pos, Direction.DOWN, true);
-        MineResultReporter.record(pos, result);
-        if (result != BlockBreakResult.IN_PROGRESS) {
-            this.activeMinePos = null;
-            if (result != BlockBreakResult.BLOCKED) this.setBlockPosCooldown(pos, ConfigUtils.getBreakCooldown());
-        }
-    }
-
-    private boolean canContinueActiveMineTarget(BlockPos pos) {
-        if (pos == null) return false;
-        BlockState state = this.level.getBlockState(pos);
-        boolean inRange = this.isInSelectionRange(pos) ? this.canReachIterationPosition(pos)
-                : Configs.Mine.MINE_TRENCH_MODE.getBooleanValue() && this.isTrenchBreakTarget(pos, state)
-                        && this.isWithinTrenchScope(pos) && this.canReachTrenchTarget(pos);
-        return inRange && InteractionUtils.canBreakBlock(pos) && this.mineRestriction(state);
-    }
-
-    @Nullable
-    private BlockState getMineCandidateState(BlockPos pos, boolean checkReach) {
-        if (pos == null || this.level == null || this.player == null || this.gameMode == null) {
-            return null;
-        }
-
-        if (!MinePlanner.canInspect(InteractionUtils.getRuntime().isRecentlyBroken(pos),
-                InteractionUtils.getRuntime().isPendingDelayedDestroy(pos))) {
-            return null;
-        }
-
-        BlockState state = this.level.getBlockState(pos);
-        if (!MinePlanner.isSolidTarget(state)) {
-            return null;
-        }
-
-        boolean checkHardness = Configs.Break.BREAK_CHECK_HARDNESS.getBooleanValue();
-        if (!MinePlanner.hardnessAllowed(checkHardness, checkHardness ? state.getDestroySpeed(this.level, pos) : 0.0F)) {
-            return null;
-        }
-
-        if (!MinePlanner.allowed(!checkReach || this.canReachIterationPosition(pos),
-                () -> !this.player.blockActionRestricted(this.level, pos, this.gameMode.getPlayerMode()),
-                () -> mineRestriction(state))) {
-            return null;
-        }
-        return state;
-    }
-
-    private void executeToolSession(Iterator<MineBreakExecutor.Target> orderedCandidates) {
-        if (!orderedCandidates.hasNext()) return;
-        MineBreakExecutor.Target firstTarget = orderedCandidates.next();
-        List<BlockPos> blocked = null;
-        Set<ToolPreparationKey> failedPreparations = null;
-        BlockBreakResult result;
-        while (true) {
-            this.toolSession.startSession(firstTarget);
-            var hand = this.player.getMainHandItem();
-            ToolPreparationKey preparation = new ToolPreparationKey(firstTarget.state(), firstTarget.bestToolItem(),
-                    hand.getItem(), hand.getComponentsPatch(), hand.getCount());
-            boolean alreadyFailed = failedPreparations != null && failedPreparations.contains(preparation);
-            if (!alreadyFailed && this.toolSession.ensureHandToolProtected(this.player, firstTarget)) {
-                result = this.executeSessionTarget(firstTarget, !this.analyzer.isCurrentToolEffective(firstTarget));
-                if (result != BlockBreakResult.BLOCKED) break;
-            }
-            if (!alreadyFailed) {
-                if (failedPreparations == null) failedPreparations = new HashSet<>();
-                failedPreparations.add(preparation);
-            }
-            if (blocked == null) blocked = new ArrayList<>();
-            blocked.add(firstTarget.pos());
-            // Keep a durability-blocked target at its rank for the next pass, while allowing
-            // a later target to prepare a different safe tool through the same guard.
-            if (!orderedCandidates.hasNext()) {
-                // This action batch cannot use the hand. Leave its positive scan facts and
-                // source cursor intact so later source slices can discover a safe tool target.
-                // Inventory wakeup or repair may offer these coordinates again at their rank.
-                // A work limit may leave uninspected ranks in this queue.
-                blocked.forEach(this.candidates::remove);
-                return;
-            }
-            firstTarget = orderedCandidates.next();
-        }
-        // Batch dispatch: the per-tick budget lives on the session (BREAK_BLOCKS_PER_TICK,
-        // 0 = unlimited). The controller has no per-call fast budget — delta>=0.7 blocks always
-        // take the same-tick START+STOP path, throttled only by the session budget and the
-        // durability guard.
-        if (this.toolSession.shouldStop(result, this.activeMinePos != null)) {
-            return;
-        }
-        while (this.toolSession.hasInstantBudget() && orderedCandidates.hasNext()) {
-            MineBreakExecutor.Target queuedTarget = orderedCandidates.next();
-            boolean switchTool = !this.toolSession.matchesSessionTool(this.analyzer, queuedTarget)
-                    || !this.analyzer.isCurrentToolEffective(queuedTarget);
-            if (!this.toolSession.ensureHandToolProtected(this.player, queuedTarget)) {
-                break;
-            }
-            // Prepare the next construction rank now; the controller retains any switch wait.
-            if (switchTool) this.toolSession.startSession(queuedTarget);
-            result = this.executeSessionTarget(queuedTarget, switchTool);
-            if (this.toolSession.shouldStop(result, this.activeMinePos != null)) {
-                break;
-            }
-        }
-    }
-
-    private record ToolPreparationKey(BlockState state, Item bestToolItem, Item heldItem,
-                                      net.minecraft.core.component.DataComponentPatch heldComponents, int heldCount) { }
-
-    private BlockBreakResult executeSessionTarget(MineBreakExecutor.Target target, boolean allowToolSwitch) {
-        boolean switchForRecovery = this.player != null
-                && target.shouldSwitchToRecoveryTool(this.player.getMainHandItem());
-        BlockBreakResult result = this.executeMineTarget(target, allowToolSwitch || switchForRecovery);
-        if (result == BlockBreakResult.BLOCKED) {
-            MineResultReporter.record(target.pos(), result);
-            return result;
-        }
-        if (result != BlockBreakResult.FAILED) {
-            this.setBlockPosCooldown(target.pos(), ConfigUtils.getBreakCooldown());
-        }
-        if (result == BlockBreakResult.COMPLETED || result == BlockBreakResult.COMPLETED_WAIT) {
-            // Batch dispatch: each same-tick START+STOP is an independent server judgment, so the
-            // budget ticks down per dispatched block, not per server slot.
-            this.toolSession.consumeInstantBudget();
-        }
-        MineResultReporter.record(target.pos(), result);
-        if (result != BlockBreakResult.IN_PROGRESS) {
-            this.removeCandidate(target.pos());
-        }
-        return result;
-    }
-
-    private BlockBreakResult executeMineTarget(MineBreakExecutor.Target target, boolean allowToolSwitch) {
-        long actionStart = System.nanoTime();
-        BlockBreakResult result;
-        try {
-            result = InteractionUtils.getRuntime().continueDestroyBlockForMine(target.pos(), Direction.DOWN, allowToolSwitch);
-        } finally {
-            this.recordIterationActionNanos(System.nanoTime() - actionStart);
-        }
-        if (result == BlockBreakResult.IN_PROGRESS) {
-            this.activeMinePos = target.pos();
-        }
-        return result;
-    }
-
-    private void removeCandidate(BlockPos pos) {
-        if (pos == null) {
-            return;
-        }
-        this.candidates.remove(pos);
+        MineToolDispatch.continueActiveMineTarget(this);
     }
 
     private boolean hasTrenchWork() {
@@ -530,261 +363,23 @@ public class MineHandler extends FeatureModuleBase {
     }
 
     private void refreshTrenchFillTargets() {
-        if (!Configs.Mine.MINE_TRENCH_MODE.getBooleanValue()
-                || this.level == null || this.playerInteractionBox == null) {
-            this.trenchFill.clear();
-            this.scanEngine.resetOwner("trench");
-            return;
-        }
-        PrinterBox interactionBox = this.playerInteractionBox.get();
-        if (interactionBox == null) return;
-        ScanWorkSlice work = this.scanEngine.openWorkSlice(NAME);
-        long discoveryStart = this.timing.start();
-        try {
-            if (work.isExceeded(0L)) return;
-            List<PrinterBox> sourceBoxes = this.getScanSourceBoxes(interactionBox);
-            this.trenchFill.refreshScope(sourceBoxes, this.level.getGameTime(),
-                    pos -> this.isFluid(this.level.getBlockState(pos)),
-                    pos -> this.isTrenchBreakTarget(pos, this.level.getBlockState(pos)));
-            Predicate<BlockPos> protectedTarget = pos -> pos.equals(this.activeMinePos);
-            long now = this.level.getGameTime();
-            int remaining = this.trenchFill.discoveryAllowance(now, this::canReachTrenchTarget, protectedTarget);
-            if (remaining == 0 || work.isExceeded(0L)) return;
-            Set<BlockPos> discovered = new LinkedHashSet<>();
-            Set<BlockPos> breakTargets = new LinkedHashSet<>();
-            Iterable<BlockPos> source = this.scanEngine.iterable("trench", trenchSourceBoxes(sourceBoxes),
-                    this.level, null, this.player, 0, ScanIntent.TRENCH, pos -> {
-                        BlockState state = this.level.getBlockState(pos);
-                        if (this.isFluid(state)) discovered.add(pos.immutable());
-                        else if (this.isTrenchBreakTarget(pos, state)) breakTargets.add(pos.immutable());
-                        else return false;
-                        return true;
-                    }, pos -> !this.trenchFill.retains(pos));
-            var iterator = source.iterator();
-            // Check capacity before hasNext(), which may advance the persistent source.
-            while (discovered.size() + breakTargets.size() < remaining && !work.isExceeded(0L)
-                    && iterator.hasNext()) iterator.next();
-            this.trenchFill.retainBatch(discovered, breakTargets, now, this::canReachTrenchTarget, protectedTarget);
-        } finally {
-            work.finish(0L);
-            this.timing.finish(NAME,
-                    me.aleksilassila.litematica.printer.core.diagnostics.RuntimeTiming.Stage.TRENCH_DISCOVERY,
-                    discoveryStart);
-        }
+        TrenchDiscovery.refreshTrenchFillTargets(this);
     }
 
     private void refreshTrenchFillMaterials() {
-        List<String> filters = Configs.Mine.MINE_TRENCH_FILL_BLOCK_LIST.getStrings();
-        if (!filters.equals(this.trenchFillFilters)) {
-            this.trenchFillFilters = new ArrayList<>(filters);
-            this.trenchFillItems = RegistryFilterResolver.resolveItems(filters).stream()
-                    .filter(item -> item instanceof BlockItem)
-                    .distinct()
-                    .toArray(Item[]::new);
-        }
+        TrenchFillExecutor.refreshTrenchFillMaterials(this);
     }
 
     private void executeTrenchFill(BlockPos pos, AtomicReference<Boolean> skipIteration) {
-        if (this.level == null || this.player == null || !this.isWithinTrenchScope(pos)
-                || !this.isFluid(this.level.getBlockState(pos))) {
-            this.trenchFill.removeFillTarget(pos);
-            return;
-        }
-        if (!this.canReachTrenchTarget(pos)) return;
-        long now = this.level.getGameTime();
-        if (!this.trenchFill.canSend(now,
-                Math.max(0, Configs.Placement.PLACE_INTERVAL.getIntegerValue()),
-                Configs.Placement.PLACE_BLOCKS_PER_TICK.getIntegerValue())) {
-            skipIteration.set(true);
-            return;
-        }
-        if (this.player.containerMenu != this.player.inventoryMenu) {
-            this.hudStats.recordStatus(HudStatsManager.Mode.MINE, HudStatus.WAITING_ITEM_SYNC);
-            this.deferTrenchFill(pos, now + 1L);
-            this.setIterationConsumedEffectiveExecution(false);
-            skipIteration.set(true);
-            return;
-        }
-        this.refreshTrenchFillMaterials();
-        if (this.trenchFillItems.length == 0) {
-            this.hudStats.recordStatus(HudStatsManager.Mode.MINE,
-                    this.trenchFillFilters.isEmpty() ? HudStatus.FILL_LIST_EMPTY : HudStatus.LIST_NO_MATCH);
-            this.deferTrenchFill(pos, now + 20L);
-            skipIteration.set(true);
-            return;
-        }
-        if (!InventoryUtils.switchToItems(this.player, this.trenchFillItems, MaterialRequest.Source.MINE)) {
-            boolean materialPresent = false;
-            for (Item item : this.trenchFillItems) {
-                if (InventoryUtils.playerHasItemInInventory(this.player, item)) {
-                    materialPresent = true;
-                    break;
-                }
-            }
-            if (materialPresent) {
-                this.hudStats.recordStatus(HudStatsManager.Mode.MINE, HudStatus.WAITING_ITEM_SYNC);
-                this.deferTrenchFill(pos, now + 1L);
-            } else {
-                this.hudStats.recordStatus(HudStatsManager.Mode.MINE, HudStatus.MISSING_FILL_MATERIAL);
-                this.missingMaterials.recordMissing(this.trenchFillItems, null, null, now);
-                this.trenchFill.deferForMaterial(pos, now + 20L);
-            }
-            this.setIterationConsumedEffectiveExecution(false);
-            skipIteration.set(true);
-            return;
-        }
-        this.missingMaterials.resolve(this.trenchFillItems, null);
-        Direction supportDirection = this.findTrenchSupport(pos);
-        if (supportDirection == null) {
-            this.deferTrenchFill(pos, now + 10L);
-            this.trenchSupportBlockedThisTick = true;
-            this.setIterationConsumedEffectiveExecution(false);
-            return;
-        }
-        BlockPos supportPos = pos.relative(supportDirection);
-        if (!this.actionBroker.queueClick(
-                supportPos,
-                supportDirection.getOpposite(),
-                net.minecraft.world.phys.Vec3.ZERO,
-                Implementation.isInteractive(this.level.getBlockState(supportPos).getBlock()),
-                1,
-                this.trenchFillItems,
-                ActionPort.ActionSource.MINE)) {
-            this.deferTrenchFill(pos, now + 2L);
-            skipIteration.set(true);
-            return;
-        }
-        var queuedLevel = this.level;
-        var queuedPlayer = this.player;
-        BlockPos queuedPos = pos.immutable();
-        Object attempt = this.trenchFill.reserveQueued(queuedPos, now);
-        if (!this.actionBroker.setQueueCompletionListener(completion -> {
-            if (this.level != queuedLevel || this.player != queuedPlayer) return;
-            long completedAt = queuedLevel.getGameTime();
-            this.trenchFill.completeQueued(queuedPos, attempt, completedAt, completion.isSent());
-        }) || !this.actionBroker.setQueueValidity(() -> this.level == queuedLevel && this.player == queuedPlayer
-                && ConfigUtils.isEnable() && ConfigUtils.isMineMode()
-                && Configs.Mine.MINE_TRENCH_MODE.getBooleanValue()
-                && this.isWithinTrenchScope(queuedPos)
-                && this.isFluid(queuedLevel.getBlockState(queuedPos)) && this.canReachTrenchTarget(queuedPos))) {
-            this.trenchFill.completeQueued(queuedPos, attempt, now, false);
-            this.actionBroker.cancelQueue();
-            this.setIterationConsumedEffectiveExecution(false);
-            skipIteration.set(true);
-            return;
-        }
-        this.actionBroker.setLook(new PlayerLook(supportDirection.getOpposite()));
-        this.actionBroker.setWaitForHorizontalLook(false);
-        ActionPort.SendResult result = this.actionBroker.sendQueue(this.player);
-        if (!result.isSent()) {
-            skipIteration.set(true);
-        }
+        TrenchFillExecutor.executeTrenchFill(this, pos, skipIteration);
     }
 
-    private void deferTrenchFill(BlockPos pos, long retryAt) {
-        this.trenchFill.defer(pos, retryAt);
-    }
-
-    private boolean canBreakTrenchTarget(BlockPos pos) {
-        if (this.level == null) return false;
-        BlockState state = this.level.getBlockState(pos);
-        return this.isTrenchBreakTarget(pos, state) && InteractionUtils.canBreakBlock(pos) && this.mineRestriction(state);
-    }
-
-    private void executeTrenchBreak(BlockPos pos, AtomicReference<Boolean> skipIteration) {
-        if (this.level == null || !this.isWithinTrenchScope(pos)
-                || !this.isTrenchBreakTarget(pos, this.level.getBlockState(pos))) {
-            this.trenchFill.removeBreakTarget(pos);
-            return;
-        }
-        if (!this.canReachTrenchTarget(pos)) {
-            skipIteration.set(true);
-            return;
-        }
-        if (!this.canBreakTrenchTarget(pos)) {
-            this.setIterationConsumedEffectiveExecution(false);
-            return;
-        }
-        if (this.activeMinePos != null && !this.activeMinePos.equals(pos)) {
-            skipIteration.set(true);
-            return;
-        }
-        BlockBreakResult result = InteractionUtils.getRuntime()
-                .continueDestroyBlockForMine(pos, Direction.DOWN, true);
-        MineResultReporter.record(pos, result);
-        if (result == BlockBreakResult.IN_PROGRESS) {
-            this.activeMinePos = pos.immutable();
-        } else if (result != BlockBreakResult.BLOCKED) {
-            this.trenchFill.removeBreakTarget(pos);
-        }
-        skipIteration.set(true);
-    }
-
-    private static List<PrinterBox> trenchSourceBoxes(List<PrinterBox> boxes) {
-        List<PrinterBox> result = new ArrayList<>(boxes.size() * 6);
-        for (PrinterBox box : boxes) {
-            result.add(box);
-            result.add(new PrinterBox(box.minX - 1, box.minY, box.minZ, box.minX - 1, box.maxY, box.maxZ));
-            result.add(new PrinterBox(box.maxX + 1, box.minY, box.minZ, box.maxX + 1, box.maxY, box.maxZ));
-            result.add(new PrinterBox(box.minX, box.minY, box.minZ - 1, box.maxX, box.maxY, box.minZ - 1));
-            result.add(new PrinterBox(box.minX, box.minY, box.maxZ + 1, box.maxX, box.maxY, box.maxZ + 1));
-            result.add(new PrinterBox(box.minX, box.minY - 1, box.minZ, box.maxX, box.minY - 1, box.maxZ));
-        }
-        return result;
-    }
-
-    private Direction findTrenchSupport(BlockPos pos) {
-        Direction[] order = {Direction.DOWN, Direction.NORTH, Direction.SOUTH,
-                Direction.EAST, Direction.WEST, Direction.UP};
-        for (Direction direction : order) {
-            BlockPos support = pos.relative(direction);
-            BlockState state = this.level.getBlockState(support);
-            if (!BlockUtils.isReplaceable(state) && PrinterUtils.canBeClicked(this.level, support)
-                    && this.canReachTrenchSupport(support, direction.getOpposite())) {
-                return direction;
-            }
-        }
-        return null;
-    }
-
-    private boolean canReachTrenchTarget(BlockPos pos) {
+    boolean canReachTrenchTarget(BlockPos pos) {
         return this.player != null && this.canReachIterationPosition(pos)
                 && PlayerUtils.isWithinBlockInteractionRange(this.player, pos, 0.0D);
     }
 
-    private boolean isWithinTrenchScope(BlockPos pos) {
-        if (this.playerInteractionBox == null || this.playerInteractionBox.get() == null) return false;
-        for (PrinterBox box : this.getScanSourceBoxes(this.playerInteractionBox.get())) {
-            if (box.contains(pos)) return true;
-            for (Direction side : TRENCH_BOUNDARY_SIDES) {
-                if (box.contains(pos.relative(side.getOpposite()))) return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean canReachTrenchSupport(BlockPos support, Direction clickedFace) {
-        if (this.player == null) return false;
-        Vec3 faceCenter = Vec3.atCenterOf(support).add(
-                clickedFace.getStepX() * 0.5D,
-                clickedFace.getStepY() * 0.5D,
-                clickedFace.getStepZ() * 0.5D);
-        double range = PlayerUtils.getPlayerBlockInteractionRange();
-        return this.player.getEyePosition().distanceToSqr(faceCenter) <= range * range;
-    }
-
-    private boolean isFluid(BlockState state) {
+    boolean isFluid(BlockState state) {
         return state != null && state.getBlock() instanceof LiquidBlock;
     }
-
-    private static final Direction[] TRENCH_BOUNDARY_SIDES = {
-            Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST, Direction.DOWN
-    };
-
-    private boolean isTrenchBreakTarget(BlockPos pos, BlockState state) {
-        if (state == null || state.getBlock() instanceof LiquidBlock) return false;
-        return !state.getFluidState().isEmpty()
-                || (state.is(Blocks.BUDDING_AMETHYST) && !this.isInSelectionRange(pos));
-    }
-
 }

@@ -12,9 +12,11 @@ import me.aleksilassila.litematica.printer.config.Configs;
 import me.aleksilassila.litematica.printer.core.runtime.FeatureLifecycle;
 import me.aleksilassila.litematica.printer.core.runtime.RuntimeEpoch;
 import me.aleksilassila.litematica.printer.enums.RadiusShapeType;
+import me.aleksilassila.litematica.printer.enums.QuickShulkerModeType;
 import me.aleksilassila.litematica.printer.guide.Guides;
 import me.aleksilassila.litematica.printer.handler.handlers.print.FallingPlacementTracker;
 import me.aleksilassila.litematica.printer.handler.handlers.print.PrintPlacementExecutor;
+import me.aleksilassila.litematica.printer.utils.minecraft.FluidContainment;
 import me.aleksilassila.litematica.printer.handler.handlers.print.PrintTaskBuildResult;
 import me.aleksilassila.litematica.printer.handler.handlers.print.PrintWorkflowScheduler;
 import me.aleksilassila.litematica.printer.integration.inventory.InventoryProvider;
@@ -119,6 +121,72 @@ class WarehouseInventoryFallbackRegressionTest {
         }
     }
 
+    @Test void walkingIntoFloorButtonRangeDoesNotSpendARequestOnUnreachableGround() throws Exception {
+        var button = Blocks.STONE_BUTTON.defaultBlockState()
+                .setValue(BlockStateProperties.ATTACH_FACE, net.minecraft.world.level.block.state.properties.AttachFace.FLOOR);
+        try (var f = new ClickFixture(button)) {
+            Configs.Print.PLACE_IN_AIR.setBooleanValue(true);
+            var player = f.client.player;
+            player.getAttribute(Attributes.BLOCK_INTERACTION_RANGE).setBaseValue(4.5D);
+            set(player, Entity.class, "eyeHeight", 1.62F);
+            set(player, Entity.class, "position", new Vec3(0.5D, 64, -5.4D));
+            assertTrue(ConfigUtils.canInteracted(TARGET));
+            assertFalse(player.isWithinBlockInteractionRange(TARGET.below(), 1.0D));
+            var edge = f.execute();
+            assertEquals(PrintPlacementResult.TaskEvent.DEFERRED, edge.taskEvent());
+            assertFalse(edge.skipIteration());
+            f.assertNoDispatchOrRestock();
+            assertFalse(f.runtime.hudStats().isPrintPlacementPending(TARGET));
+
+            var near = TARGET.north();
+            f.schematic.states.put(near, button);
+            f.level.blocks.put(near.below(), Blocks.STONE.defaultBlockState());
+            assertEquals(PrintPlacementResult.TaskEvent.SUCCESS, f.execute(near).taskEvent());
+            set(player, Entity.class, "position", new Vec3(0.5D, 64, -5.2D));
+            assertTrue(player.isWithinBlockInteractionRange(TARGET.below(), 1.0D));
+            assertEquals(PrintPlacementResult.TaskEvent.SUCCESS, f.execute().taskEvent());
+            assertEquals(2, f.manager.warehouseSends);
+            assertTrue(f.dispatch.hits.isEmpty());
+        }
+    }
+
+    @Test void oneHundredMissingTargetsShareOneLookupAndFreshLooseStockCanImmediatelyPlace() throws Exception {
+        var slab = Blocks.QUARTZ_SLAB.defaultBlockState();
+        try (var f = new ClickFixture(slab)) {
+            Configs.Special.VOID_WAREHOUSE_DIRECT_PLACE.setBooleanValue(false);
+            var inv = f.client.player.getInventory();
+            inv.setItem(0, ItemStack.EMPTY);
+            for (int i = 0; i < 100; i++) {
+                var pos = TARGET.offset(i % 10 - 5, 0, i / 10 - 5);
+                f.schematic.states.put(pos, slab);
+                f.level.blocks.put(pos.below(), Blocks.STONE.defaultBlockState());
+                assertEquals(PrintPlacementResult.TaskEvent.MATERIAL_UNAVAILABLE, f.execute(pos).taskEvent());
+            }
+            assertEquals(1, f.legacyRequests);
+            inv.setItem(0, new ItemStack(Items.QUARTZ_SLAB, 2));
+            assertEquals(PrintPlacementResult.TaskEvent.SUCCESS, f.execute().taskEvent());
+            assertEquals(1, f.dispatch.hits.size());
+            assertEquals(1, f.legacyRequests);
+
+            inv.setItem(0, ItemStack.EMPTY);
+            var context = new SchematicBlockContext(f.client, f.level, f.schematic, TARGET);
+            var alternatives = new Guides().buildAction(context).orElseThrow().setItems(Items.QUARTZ_SLAB, Items.STONE_SLAB);
+            f.executor.execute(context, alternatives, null);
+            assertEquals(2, f.legacyRequests, "A miss for a single material cannot suppress its alternatives");
+            f.executor.execute(context, alternatives, null);
+            assertEquals(2, f.legacyRequests);
+
+            Configs.Placement.QUICK_SHULKER.setBooleanValue(true);
+            f.executor.beginIteration();
+            f.execute();
+            assertEquals(3, f.legacyRequests);
+            assertEquals(1, f.boxRequests, "The next scan must see a newly available supplier");
+            assertTrue(f.runtime.materialRequests().isBusy());
+            f.execute();
+            assertEquals(1, f.boxRequests, "An existing withdrawal must not dispatch a second time");
+        }
+    }
+
     @ParameterizedTest @ValueSource(strings = {"unchanged", "schematicReplaced", "sourceLost"})
     void queuedWarehouseStairRequiresTheSameSchematicAndSourceAtDispatch(String change) throws Exception {
         var holder = SchematicWorldHandler.INSTANCE;
@@ -191,6 +259,27 @@ class WarehouseInventoryFallbackRegressionTest {
         }
     }
 
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void emptyWarehouseOnlyAsksTheEnabledCarriedBoxForRealStock(boolean enabled) throws Exception {
+        try (var f = new ClickFixture(Blocks.QUARTZ_SLAB.defaultBlockState())) {
+            Configs.Placement.QUICK_SHULKER.setBooleanValue(enabled);
+            f.emptyWarehouse();
+            var inv = f.client.player.getInventory();
+            inv.setItem(0, ItemStack.EMPTY);
+            var box = new ItemStack(Items.BLUE_SHULKER_BOX);
+            inv.setItem(10, box);
+            assertEquals(PrintPlacementResult.TaskEvent.MATERIAL_UNAVAILABLE, f.execute().taskEvent());
+            assertEquals(0, f.boxRequests);
+            box.set(net.minecraft.core.component.DataComponents.CONTAINER,
+                    net.minecraft.world.item.component.ItemContainerContents.fromItems(List.of(new ItemStack(Items.QUARTZ_SLAB, 8))));
+            var result = f.execute();
+            assertEquals(PrintPlacementResult.TaskEvent.MATERIAL_UNAVAILABLE, result.taskEvent());
+            assertEquals(enabled, result.skipIteration(), "only an active withdrawal should pause printing");
+            assertEquals(enabled ? 1 : 0, f.boxRequests);
+            f.assertNoDispatchOrRestock();
+        }
+    }
+
     @Test void warehouseFallbackCannotConsumeReservedBackpackItems() throws Exception {
         try (var f = new ClickFixture(Blocks.QUARTZ_SLAB.defaultBlockState())) {
             f.emptyWarehouse();
@@ -210,6 +299,30 @@ class WarehouseInventoryFallbackRegressionTest {
             assertTrue(me.aleksilassila.litematica.printer.utils.VoidWarehouseTriggerItem.isTrigger(
                     f.client.player.getMainHandItem()));
             assertEquals(PrintPlacementResult.TaskEvent.MATERIAL_UNAVAILABLE, f.execute().taskEvent());
+            f.assertNoDispatchOrRestock();
+        }
+    }
+
+    @Test void boxedStockMustRespectReserveAndIgnoreWarehouseTriggers() throws Exception {
+        try (var f = new ClickFixture(Blocks.CRAFTING_TABLE.defaultBlockState())) {
+            Configs.Placement.QUICK_SHULKER.setBooleanValue(true);
+            Configs.Print.PRINT_RESERVE_ITEMS.setBooleanValue(true);
+            Configs.Print.PRINT_RESERVE_ITEM_COUNT.setIntegerValue(2);
+            f.emptyWarehouse();
+            var trigger = new ItemStack(Items.CRAFTING_TABLE, 8);
+            trigger.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME,
+                    net.minecraft.network.chat.Component.literal("Void Warehouse"));
+            var box = new ItemStack(Items.SHULKER_BOX);
+            box.set(net.minecraft.core.component.DataComponents.CONTAINER,
+                    net.minecraft.world.item.component.ItemContainerContents.fromItems(List.of(trigger, new ItemStack(Items.CRAFTING_TABLE, 2))));
+            var inventory = f.client.player.getInventory();
+            inventory.setItem(0, ItemStack.EMPTY);
+            inventory.setItem(11, box);
+            assertFalse(f.execute().skipIteration());
+            assertEquals(0, f.boxRequests);
+            inventory.setItem(10, new ItemStack(Items.CRAFTING_TABLE));
+            assertTrue(f.execute().skipIteration());
+            assertEquals(1, f.boxRequests);
             f.assertNoDispatchOrRestock();
         }
     }
@@ -302,6 +415,7 @@ class WarehouseInventoryFallbackRegressionTest {
         }
     }
     private static class SneakPlayer extends WaterSupportRegressionTest.WaterPlayer {
+        @Override public double blockInteractionRange() { return getAttributeValue(Attributes.BLOCK_INTERACTION_RANGE); }
         boolean shift;
         @Override public boolean isShiftKeyDown() { return this.shift; }
         @Override public void setShiftKeyDown(boolean shift) { this.shift = shift; }
@@ -327,6 +441,7 @@ class WarehouseInventoryFallbackRegressionTest {
         final boolean oldReserve = Configs.Print.PRINT_RESERVE_ITEMS.getBooleanValue();
         final boolean oldProtocol = Configs.Print.EASY_PLACE_PROTOCOL.getBooleanValue();
         final boolean oldQuickShulker = Configs.Placement.QUICK_SHULKER.getBooleanValue();
+        final QuickShulkerModeType oldQuickMode = (QuickShulkerModeType) Configs.Placement.QUICK_SHULKER_MODE.getOptionListValue();
         final int oldWorkRange = Configs.Core.WORK_RANGE.getIntegerValue();
         final Object oldShape = Configs.Core.ITERATOR_SHAPE.getOptionListValue();
         final PlacementCapture manager = new PlacementCapture();
@@ -342,6 +457,7 @@ class WarehouseInventoryFallbackRegressionTest {
             Configs.Print.PRINT_RESERVE_ITEMS.setBooleanValue(false);
             Configs.Print.EASY_PLACE_PROTOCOL.setBooleanValue(false);
             Configs.Placement.QUICK_SHULKER.setBooleanValue(false);
+            Configs.Placement.QUICK_SHULKER_MODE.setOptionListValue(QuickShulkerModeType.CLICK_SLOT);
             Configs.Core.WORK_RANGE.setIntegerValue(64);
             Configs.Core.CHECK_PLAYER_INTERACTION_RANGE.setBooleanValue(true);
             Configs.Core.ITERATOR_SHAPE.setOptionListValue(RadiusShapeType.SPHERE);
@@ -394,6 +510,16 @@ class WarehouseInventoryFallbackRegressionTest {
                     legacyRequests++;
                     return new MaterialReservation(request.token(), MaterialReservation.State.UNAVAILABLE);
                 }
+            }, new InventoryProvider() {
+                @Override public String id() { return "quick_shulker"; }
+                @Override public boolean supportsCarriedBoxFallback() { return true; }
+                @Override public MaterialReservation request(MaterialRequest request) {
+                    if (!Configs.Placement.QUICK_SHULKER.getBooleanValue()) {
+                        return new MaterialReservation(request.token(), MaterialReservation.State.UNAVAILABLE);
+                    }
+                    boxRequests++;
+                    return new MaterialReservation(request.token(), MaterialReservation.State.PENDING);
+                }
             }));
             set(runtime, me.aleksilassila.litematica.printer.runtime.PrinterRuntime.class, "materialRequests", requests);
             set(runtime, me.aleksilassila.litematica.printer.runtime.PrinterRuntime.class, "scanEngine",
@@ -406,11 +532,16 @@ class WarehouseInventoryFallbackRegressionTest {
 
         PrintPlacementExecutor executorFor(ActionPort port) {
             return new PrintPlacementExecutor(port, new CooldownUtils(), runtime.inventorySwitchGuard(), runtime.hudStats(),
-                    new MissingMaterialTracker(), new LitematicaAdapter(), new FallingPlacementTracker(), runtime.materialRequests());
+                    new MissingMaterialTracker(), new LitematicaAdapter(), new FallingPlacementTracker(), runtime.materialRequests(),
+                    new FluidContainment());
         }
 
         PrintPlacementResult execute() {
-            var context = new SchematicBlockContext(client, level, schematic, TARGET);
+            return execute(TARGET);
+        }
+
+        PrintPlacementResult execute(BlockPos pos) {
+            var context = new SchematicBlockContext(client, level, schematic, pos);
             var action = new Guides().buildAction(context).orElseThrow();
             return executor.execute(context, action, null);
         }
@@ -424,6 +555,7 @@ class WarehouseInventoryFallbackRegressionTest {
         final Map<Field, Object> networkFields = new java.util.LinkedHashMap<>();
         Object warehouseState;
         int legacyRequests;
+        int boxRequests;
 
         void setupWarehouse() throws Exception {
             Configs.Special.VOID_WAREHOUSE_DIRECT_PLACE.setBooleanValue(true);
@@ -486,6 +618,7 @@ class WarehouseInventoryFallbackRegressionTest {
             Configs.Print.PRINT_RESERVE_ITEMS.setBooleanValue(oldReserve);
             Configs.Print.EASY_PLACE_PROTOCOL.setBooleanValue(oldProtocol);
             Configs.Placement.QUICK_SHULKER.setBooleanValue(oldQuickShulker);
+            Configs.Placement.QUICK_SHULKER_MODE.setOptionListValue(oldQuickMode);
             Configs.Core.WORK_RANGE.setIntegerValue(oldWorkRange);
             Configs.Core.ITERATOR_SHAPE.setOptionListValue((RadiusShapeType) oldShape);
             Configs.Print.PRINT_RESERVE_ITEM_COUNT.setIntegerValue(oldReserveCount);

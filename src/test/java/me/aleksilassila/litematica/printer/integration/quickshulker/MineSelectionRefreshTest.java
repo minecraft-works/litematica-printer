@@ -10,19 +10,26 @@ import fi.dy.masa.malilib.config.options.ConfigOptionList;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import me.aleksilassila.litematica.printer.config.Configs;
+import me.aleksilassila.litematica.printer.core.action.ResourceLease;
 import me.aleksilassila.litematica.printer.core.diagnostics.RuntimeTiming;
+import me.aleksilassila.litematica.printer.core.runtime.RuntimeEpoch;
 import me.aleksilassila.litematica.printer.enums.SelectionType;
+import me.aleksilassila.litematica.printer.enums.WorkingModeType;
 import me.aleksilassila.litematica.printer.handler.FeatureModuleBase;
 import me.aleksilassila.litematica.printer.handler.HudStatsManager;
 import me.aleksilassila.litematica.printer.handler.handlers.MineHandler;
 import me.aleksilassila.litematica.printer.integration.litematica.LitematicaAdapter;
 import me.aleksilassila.litematica.printer.mixin_extension.BlockBreakResult;
+import me.aleksilassila.litematica.printer.printer.ActionManager;
 import me.aleksilassila.litematica.printer.printer.PrinterBox;
+import me.aleksilassila.litematica.printer.printer.action.ActionBroker;
 import me.aleksilassila.litematica.printer.printer.action.ActionPort;
+import me.aleksilassila.litematica.printer.printer.action.PlacementPolicy;
 import me.aleksilassila.litematica.printer.runtime.PrinterRuntime;
 import me.aleksilassila.litematica.printer.runtime.RuntimeAccess;
 import me.aleksilassila.litematica.printer.utils.CooldownUtils;
@@ -170,6 +177,74 @@ class MineSelectionRefreshTest {
         }
     }
 
+    @ParameterizedTest @CsvSource({"0,3", "2,2"})
+    void instantTrenchBreaksCanShareOneTickWithinTheMiningBudget(int budget, long expected) throws Exception {
+        try (var f = new Fixture(false)) {
+            Configs.Mine.MINE_TRENCH_MODE.setBooleanValue(true);
+            Configs.Break.BREAK_BLOCKS_PER_TICK.setIntegerValue(budget);
+            f.callToolSession("beginTick");
+            f.bounds(FIRST, FIRST);
+            for (BlockPos pos : List.of(FIRST.north(), FIRST.east(), FIRST.west())) {
+                f.candidates.state(pos, Blocks.SEAGRASS.defaultBlockState());
+            }
+            f.refreshTrench();
+            var ready = f.readyBreakTargets();
+            assertEquals(3, ready.size());
+            var stop = new AtomicReference<>(false);
+            for (BlockPos pos : ready) {
+                invoke(MineHandler.class, f.mining.mineHandler, "executeIteration",
+                        new Class<?>[]{BlockPos.class, AtomicReference.class}, pos, stop);
+                if (stop.get()) break;
+            }
+            assertEquals(expected, f.actions().stream().filter(action -> action == Action.START_DESTROY_BLOCK).count());
+        }
+    }
+
+    @ParameterizedTest @CsvSource({"true,2,2", "true,1,1", "false,2,0"})
+    void miningAColumnPrefersReachableSelectedSandAboveItsSupportOnlyInTrenches(
+            boolean trench, int selectionHeight, int firstBreakHeight) throws Exception {
+        try (var f = new Fixture(true)) {
+            Configs.Mine.MINE_TRENCH_MODE.setBooleanValue(trench);
+            f.bounds(FIRST, FIRST.above(selectionHeight));
+            f.candidates.state(FIRST, Blocks.STONE.defaultBlockState());
+            f.candidates.state(FIRST.above(), Blocks.SAND.defaultBlockState());
+            f.candidates.state(FIRST.above(2), Blocks.SAND.defaultBlockState());
+            f.iterate(FIRST);
+
+            f.dispatch();
+
+            assertEquals(List.of(FIRST.above(firstBreakHeight)), f.mining.connection.packets.stream()
+                    .filter(packet -> packet.getAction() == Action.START_DESTROY_BLOCK)
+                    .map(net.minecraft.network.protocol.game.ServerboundPlayerActionPacket::getPos).toList());
+        }
+    }
+
+    @ParameterizedTest @CsvSource({"0,false,4", "2,false,2", "0,true,1"})
+    void aTrenchColumnContinuesDownwardWithinTheCurrentBreakBudget(int budget, boolean delayed, int count)
+            throws Exception {
+        try (var f = new Fixture(false)) {
+            Configs.Mine.MINE_TRENCH_MODE.setBooleanValue(true);
+            Configs.Break.BREAK_USE_DELAYED_DESTROY.setBooleanValue(delayed);
+            Configs.Break.BREAK_BLOCKS_PER_TICK.setIntegerValue(budget);
+            f.callToolSession("beginTick");
+            f.mining.player.speed = 30.0F;
+            var column = List.of(FIRST.above(3), FIRST.above(2), FIRST.above(), FIRST);
+            f.bounds(FIRST, column.getFirst());
+            f.candidates.level.trenchWorld = new java.util.HashMap<>();
+            for (BlockPos pos : column) {
+                f.candidates.level.trenchWorld.put(pos, Blocks.SAND.defaultBlockState());
+            }
+            f.iterate(FIRST);
+
+            f.dispatch();
+
+            assertEquals(column.subList(0, count), f.mining.connection.packets.stream()
+                    .filter(packet -> packet.getAction() == Action.START_DESTROY_BLOCK)
+                    .map(net.minecraft.network.protocol.game.ServerboundPlayerActionPacket::getPos).toList());
+            assertEquals(delayed ? 0 : count, f.mining.port.localDestroys);
+        }
+    }
+
     @Test void aDryTrenchQueuesBuddingAmethystOnlyOnItsSidesAndFloor() throws Exception {
         try (var f = new Fixture(false)) {
             Configs.Mine.MINE_TRENCH_MODE.setBooleanValue(true);
@@ -249,6 +324,56 @@ class MineSelectionRefreshTest {
             invoke(FeatureModuleBase.class, f.mining.mineHandler, "runIterationIfNeeded", new Class<?>[0]);
             assertEquals(List.of(Action.START_DESTROY_BLOCK), f.actions());
             assertEquals(wall, f.mining.port.pos);
+        }
+    }
+
+    @Test void aDurabilityBlockedTrenchWallYieldsToSafeMiningAndResumesWhenTheToolChanges() throws Exception {
+        int oldReserve = Configs.Break.BREAK_TOOL_RESERVE.getIntegerValue();
+        try (var f = new Fixture(false); var schematic = new HeadlessSchematicBinding()) {
+            Configs.Mine.MINE_TRENCH_MODE.setBooleanValue(true);
+            Configs.Break.BREAK_TOOL_RESERVE.setIntegerValue(5);
+            f.bounds(FIRST, FIRST);
+            BlockPos wall = FIRST.east();
+            f.candidates.state(wall, Blocks.BUDDING_AMETHYST.defaultBlockState());
+            f.candidates.state(FIRST, Blocks.SHORT_GRASS.defaultBlockState());
+            var pick = new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND_PICKAXE);
+            var enchantments = net.minecraft.data.registries.VanillaRegistries.createLookup()
+                    .lookupOrThrow(net.minecraft.core.registries.Registries.ENCHANTMENT);
+            pick.enchant(enchantments.getOrThrow(net.minecraft.world.item.enchantment.Enchantments.EFFICIENCY), 5);
+            pick.setDamageValue(pick.getMaxDamage() - 1);
+            f.candidates.setSlot(0, pick);
+            f.candidates.setSlot(1, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND_SHOVEL));
+            f.candidates.selectSlot(0);
+            f.installLoadedSectionMetadata();
+            var scan = f.installScan();
+            var scope = new PrinterBox(FIRST, wall);
+            for (int tick = 1; tick <= 3; tick++) {
+                f.candidates.level.tick = tick;
+                scan.beginTick(f.candidates.level, null, tick);
+                invoke(MineHandler.class, f.mining.mineHandler, "preprocess", new Class<?>[0]);
+                invoke(FeatureModuleBase.class, f.mining.mineHandler, "runIteration", new Class<?>[]{PrinterBox.class}, scope);
+                if (tick == 1) {
+                    assertTrue(f.actions().contains(Action.START_DESTROY_BLOCK),
+                            "Rejecting one wall should leave this same scan allowance available for safe work");
+                }
+            }
+            assertEquals(List.of(FIRST, FIRST), f.mining.connection.packets.stream().map(packet -> packet.getPos()).toList(),
+                    "Zero-hardness grass is safe for the worn pick and must not be starved by the protected wall");
+            assertEquals(List.of(Action.START_DESTROY_BLOCK, Action.STOP_DESTROY_BLOCK), f.actions());
+            assertEquals(pick.getMaxDamage() - 1, pick.getDamageValue());
+            assertFalse(f.readyBreakTargets().contains(wall), "A rejected wall must not prepare the same tool each tick");
+
+            f.candidates.selectSlot(1);
+            invoke(MineHandler.class, f.mining.mineHandler, "onInventoryAvailabilityChanged", new Class<?>[0]);
+            assertTrue(f.readyBreakTargets().contains(wall), "The still-present wall should regain priority on inventory wakeup");
+            f.candidates.level.tick++;
+            scan.beginTick(f.candidates.level, null, f.candidates.level.tick);
+            invoke(MineHandler.class, f.mining.mineHandler, "preprocess", new Class<?>[0]);
+            invoke(FeatureModuleBase.class, f.mining.mineHandler, "runIteration", new Class<?>[]{PrinterBox.class}, scope);
+            assertTrue(f.mining.connection.packets.stream().anyMatch(packet ->
+                    wall.equals(packet.getPos()) && packet.getAction() == Action.START_DESTROY_BLOCK));
+        } finally {
+            Configs.Break.BREAK_TOOL_RESERVE.setIntegerValue(oldReserve);
         }
     }
 
@@ -377,6 +502,79 @@ class MineSelectionRefreshTest {
                     "The excluded target must not restart or finish after cancellation");
             assertEquals(7, f.cooldowns.getRemainingCooldown(f.candidates.level, MineHandler.NAME, FIRST),
                     "Cancelling a stale target must not reset its normal cooldown");
+        }
+    }
+
+    @Test void activeMultiModeMiningReservesItsHandUntilTheServerConfirmsTheBreak() throws Exception {
+        try (var f = new Fixture(false)) {
+            var broker = new ActionBroker(() -> RuntimeEpoch.INITIAL, () -> null,
+                    new ActionManager(source -> new PlacementPolicy(() -> -1, false, false)));
+            set(f.mining.mineHandler, FeatureModuleBase.class, "actionBroker", broker);
+            Configs.Core.WORK_MODE.setOptionListValue(WorkingModeType.MULTI);
+            f.start(FIRST);
+            assertTrue(f.mining.port.destroying);
+            assertFalse(broker.tryAcquire("print", EnumSet.of(ResourceLease.MAIN_HAND, ResourceLease.LOOK), 0L),
+                    "A later module cannot take the tool from a slow native break");
+
+            for (int i = 0; i < 20 && f.mining.port.destroying; i++) {
+                f.advanceTick();
+                f.continueActive();
+            }
+            assertEquals(List.of(Action.START_DESTROY_BLOCK, Action.STOP_DESTROY_BLOCK), f.actions());
+            assertFalse(broker.tryAcquire("print", EnumSet.of(ResourceLease.MAIN_HAND, ResourceLease.LOOK), 0L),
+                    "Sending STOP cannot release the hand while the server is still breaking the block");
+            f.advanceTick();
+            f.continueActive();
+            assertEquals(List.of(Action.START_DESTROY_BLOCK, Action.STOP_DESTROY_BLOCK), f.actions(),
+                    "The pending confirmation must prevent another START");
+
+            f.candidates.state(FIRST, Blocks.AIR.defaultBlockState());
+            f.mining.controller.confirmServerBlockUpdate(FIRST, true);
+            f.advanceTick();
+            f.continueActive();
+            assertTrue(f.mining.mineHandler.madeMiningProgress(),
+                    "A server-confirmed break counts as progress even if no new packets were sent this tick");
+            assertTrue(broker.tryAcquire("print", EnumSet.of(ResourceLease.MAIN_HAND, ResourceLease.LOOK), 0L),
+                    "The same hand becomes available when the server confirms the break");
+        }
+    }
+
+    @Test void activeMiningDoesNotProgressThroughAnExistingPrintHandLease() throws Exception {
+        try (var f = new Fixture(false)) {
+            var broker = new ActionBroker(() -> RuntimeEpoch.INITIAL, () -> null,
+                    new ActionManager(source -> new PlacementPolicy(() -> -1, false, false)));
+            set(f.mining.mineHandler, FeatureModuleBase.class, "actionBroker", broker);
+            f.start(FIRST);
+            float progress = f.mining.port.progress;
+            Configs.Core.WORK_MODE.setOptionListValue(WorkingModeType.MULTI);
+            assertTrue(broker.tryAcquire("print", EnumSet.of(ResourceLease.MAIN_HAND, ResourceLease.LOOK), 0L));
+            f.advanceTick();
+            f.continueActive();
+            assertEquals(progress, f.mining.port.progress);
+            assertEquals(List.of(Action.START_DESTROY_BLOCK), f.actions());
+            broker.releaseOwner("print");
+
+            f.advanceTick();
+            f.continueActive();
+            assertEquals(FIRST, f.mining.port.pos);
+            assertTrue(f.mining.port.progress > progress);
+            assertEquals(List.of(Action.START_DESTROY_BLOCK), f.actions());
+        }
+    }
+
+    @Test void retainedMineBatchWaitsForAnEarlierModulesMaterialTransfer() throws Exception {
+        try (var f = new Fixture(false)) {
+            var broker = new ActionBroker(() -> RuntimeEpoch.INITIAL, () -> null,
+                    new ActionManager(source -> new PlacementPolicy(() -> -1, false, false)));
+            set(f.mining.mineHandler, FeatureModuleBase.class, "actionBroker", broker);
+            f.queue(FIRST);
+            assertTrue(broker.tryAcquire("quick_shulker", EnumSet.of(ResourceLease.MAIN_HAND), 0L));
+            f.dispatch();
+            assertTrue(f.actions().isEmpty(), "Retained candidates cannot bypass a hand owner from the same tick");
+            broker.releaseOwner("quick_shulker");
+
+            f.dispatch();
+            assertEquals(List.of(Action.START_DESTROY_BLOCK), f.actions());
         }
     }
 
@@ -674,8 +872,10 @@ class MineSelectionRefreshTest {
             })) {
                 var adapter = new me.aleksilassila.litematica.printer.integration.tweakeroo.TweakerooAdapter();
                 assertTrue(adapter.isDurabilityGuardActive());
+                int reads = bindings.guardReads;
                 assertFalse(adapter.isCurrentToolUsable(wornPick));
                 assertTrue(adapter.isCurrentToolUsable(shovel));
+                assertEquals(2, bindings.guardReads - reads, "Read the live swap toggle once per tool check");
                 f.candidates.beginTick();
                 f.callToolSession("beginTick");
 
@@ -927,6 +1127,7 @@ class MineSelectionRefreshTest {
     /** Real adapter/durability checks with only optional-mod reflection endpoints simulated. */
     private static final class DurabilityGuardBindings implements AutoCloseable {
         private static java.util.function.Consumer<BlockPos> switchAction;
+        int guardReads;
         final List<BlockPos> switches = new java.util.ArrayList<>();
         final Object loader = net.fabricmc.loader.api.FabricLoader.getInstance();
         final Object previousModMap;
@@ -948,7 +1149,13 @@ class MineSelectionRefreshTest {
             }
             var enabled = new fi.dy.masa.malilib.config.options.ConfigBoolean("testDurability", true);
             set(null, utils, "tweakToolSwitchEnum", enabled);
-            set(null, utils, "tweakSwapAlmostBrokenToolsEnum", enabled);
+            set(null, utils, "tweakSwapAlmostBrokenToolsEnum",
+                    new fi.dy.masa.malilib.config.options.ConfigBoolean("testSwap", true) {
+                        @Override public boolean getBooleanValue() {
+                            guardReads++;
+                            return super.getBooleanValue();
+                        }
+                    });
             set(null, utils, "getBooleanValueMethod", enabled.getClass().getMethod("getBooleanValue"));
             var effective = DurabilityGuardBindings.class.getDeclaredMethod("switchEffective", BlockPos.class);
             effective.setAccessible(true);
@@ -1113,7 +1320,7 @@ class MineSelectionRefreshTest {
         List<BlockPos> readyBreakTargets() throws Exception {
             Object state = get(mining.mineHandler, MineHandler.class, "trenchFill");
             return (List<BlockPos>) invoke(state.getClass(), state, "readyBreakTargets",
-                    new Class<?>[]{Predicate.class}, (Predicate<BlockPos>) pos -> true);
+                    new Class<?>[]{long.class, Predicate.class}, candidates.level.tick, (Predicate<BlockPos>) pos -> true);
         }
 
         void callToolSession(String name) throws Exception {
@@ -1145,6 +1352,9 @@ class MineSelectionRefreshTest {
     /** Bridges the field port to vanilla's real cancellation method, as the production mixin does. */
     static class MineGameMode extends MiningInteractionRegressionTest.GameMode {
         MiningInteractionRegressionTest.Fixture fixture;
+        @Override public boolean litematica_printer$isPendingDelayedDestroy(BlockPos pos) {
+            return controller.isPendingDelayedDestroy(pos);
+        }
         @Override public BlockBreakResult litematica_printer$continueDestroyBlockForMine(
                 BlockPos pos, Direction direction, boolean allowToolSwitch) {
             return controller.continueForMine(pos, direction, allowToolSwitch);

@@ -63,7 +63,6 @@ public class LegacyEasyPlaceTargetTest {
         final Schematic schematic = allocate(Schematic.class);
         final boolean oldFirst = Configs.Generic.EASY_PLACE_FIRST.getBooleanValue();
         final List<Item> requests = new ArrayList<>();
-        final List<Item> takeItOutRequests = new ArrayList<>();
         RayTraceWrapper selected = new RayTraceWrapper(HitType.SCHEMATIC_BLOCK, HIT);
         Entity easyPlaceCamera;
         RayTraceWrapper cameraHit;
@@ -72,6 +71,7 @@ public class LegacyEasyPlaceTargetTest {
         boolean tooFast;
         boolean restricted;
         boolean requestConsumed = true;
+        boolean earlyHook = true;
         boolean useRealRequests;
         int nativePicks;
         double tracedRange;
@@ -225,7 +225,6 @@ public class LegacyEasyPlaceTargetTest {
             if (!result.isCancelled()) f.programmaticPick();
             assertSame(InteractionResult.PASS, result.getReturnValue());
             assertTrue(f.requests.isEmpty());
-            assertTrue(f.takeItOutRequests.isEmpty());
 
             f.middleClick();
             assertEquals(List.of(Items.STONE), f.requests);
@@ -316,6 +315,22 @@ public class LegacyEasyPlaceTargetTest {
         }
     }
 
+    @Test void withoutEarlyThirdPartyHooksTheNativeTargetMakesExactlyOneRequest() throws Exception {
+        try (var f = new Fixture()) {
+            f.earlyHook = false;
+            assertFalse(f.rightClick());
+            assertNull(f.traceMethod, "The HEAD callback must leave ray tracing to Litematica");
+            var callback = new CallbackInfoReturnable<InteractionResult>("doEasyPlaceAction", true);
+            var nativeTarget = f.mixin.getDeclaredMethod("litematicaPrinter$nativeTarget", Minecraft.class,
+                    CallbackInfoReturnable.class, BlockPos.class, BlockState.class, ItemStack.class);
+            nativeTarget.setAccessible(true);
+            nativeTarget.invoke(null, f.game.client, callback, TARGET, Blocks.STONE.defaultBlockState(), new ItemStack(Items.STONE));
+            assertTrue(callback.isCancelled());
+            assertEquals(List.of(Items.STONE), f.requests);
+            assertNull(f.traceMethod);
+        }
+    }
+
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void foreignAutomaticPickDoesNotBecomeAPrinterMaterialRequest(boolean easyPlaceEnabled) throws Exception {
         try (var f = new Fixture()) {
@@ -323,22 +338,12 @@ public class LegacyEasyPlaceTargetTest {
             try {
                 Configs.Generic.EASY_PLACE_MODE.setBooleanValue(easyPlaceEnabled);
                 // TIO's own mouse callback invokes this shared method without a user pick hotkey.
-                assertTrue(f.programmaticPick().isCancelled(), "TIO's own request stays under inventory ownership");
+                assertFalse(f.programmaticPick().isCancelled());
                 assertTrue(f.requests.isEmpty(), "A foreign automatic pick must not fall through to the warehouse or other Printer providers");
-                assertEquals(List.of(Items.STONE), f.takeItOutRequests);
-                assertEquals(0, f.nativePicks, "Do not retry outside the guarded TIO-only request");
+                assertEquals(1, f.nativePicks);
             } finally {
                 Configs.Generic.EASY_PLACE_MODE.setBooleanValue(previous);
             }
-        }
-    }
-
-    @Test void foreignMissingMaterialRetainsTheTakeItOutSynchronizationBoundary() throws Exception {
-        try (var f = new Fixture()) {
-            f.programmaticPick();
-            assertEquals(List.of(Items.STONE), f.takeItOutRequests,
-                    "TIO's request must retain inventory ownership instead of being sent outside the broker");
-            assertTrue(f.requests.isEmpty(), "The TIO-only request cannot enter the shared fallback chain");
         }
     }
 
@@ -350,7 +355,7 @@ public class LegacyEasyPlaceTargetTest {
                 Configs.Generic.EASY_PLACE_MODE.setBooleanValue(easyPlaceEnabled);
                 for (String entry : List.of("pick_first", "pick_last", "pick_last_on_use", "easy_place")) {
                     f.requests.clear();
-                    assertTrue(f.programmaticPick().isCancelled());
+                    assertFalse(f.programmaticPick().isCancelled());
                     assertTrue(f.requests.isEmpty());
                     if (entry.equals("easy_place")) {
                         // The real use handler calls Easy Place only while its mode is enabled.
@@ -360,7 +365,7 @@ public class LegacyEasyPlaceTargetTest {
                     }
                     assertEquals(entry.equals("easy_place") && !easyPlaceEnabled ? List.of() : List.of(Items.STONE), f.requests);
                     int submitted = f.requests.size();
-                    assertTrue(f.programmaticPick().isCancelled());
+                    assertFalse(f.programmaticPick().isCancelled());
                     assertEquals(submitted, f.requests.size(), "The following ordinary right-click must not inherit authorization");
                 }
             } finally {
@@ -376,7 +381,7 @@ public class LegacyEasyPlaceTargetTest {
             var thrown = assertThrows(java.lang.reflect.InvocationTargetException.class,
                     () -> f.wrapUserPick(useKey, args -> { throw failure; }, false));
             assertSame(failure, thrown.getCause());
-            assertTrue(f.programmaticPick().isCancelled());
+            assertFalse(f.programmaticPick().isCancelled());
             assertTrue(f.requests.isEmpty());
             f.middleClick();
             assertEquals(List.of(Items.STONE), f.requests);
@@ -390,9 +395,9 @@ public class LegacyEasyPlaceTargetTest {
             assertFalse(f.userPick(false, useKey));
             assertEquals(List.of(Items.STONE), f.requests);
             assertEquals(1, f.nativePicks);
-            assertTrue(f.programmaticPick().isCancelled());
+            assertFalse(f.programmaticPick().isCancelled());
             assertEquals(List.of(Items.STONE), f.requests);
-            assertEquals(1, f.nativePicks);
+            assertEquals(2, f.nativePicks);
         }
     }
 
@@ -421,6 +426,11 @@ public class LegacyEasyPlaceTargetTest {
     }
 
     public static final class Context {
+        public static boolean requiresLegacyHead() { return active.earlyHook; }
+        public static boolean intercept(Minecraft client, BlockPos pos, BlockState expected, ItemStack stack, boolean modern) {
+            assertFalse(modern);
+            return handleEasyPlacePickBlock(client.player, stack);
+        }
         public static Entity easyPlaceTraceEntity(Minecraft client) {
             return active.easyPlaceCamera == null ? client.player : active.easyPlaceCamera;
         }
@@ -433,12 +443,11 @@ public class LegacyEasyPlaceTargetTest {
             return active.useRealRequests
                     && me.aleksilassila.litematica.printer.utils.mods.QuickShulkerBridge.inventoryOperationPending();
         }
-        public static boolean handleTakeItOutPickBlock(LocalPlayer player, ItemStack stack) {
+        public static boolean blockForeignSchematicPick(LocalPlayer player, ItemStack stack) {
             if (active.useRealRequests) {
-                return me.aleksilassila.litematica.printer.utils.mods.QuickShulkerBridge.handleTakeItOutPickBlock(player, stack);
+                return me.aleksilassila.litematica.printer.utils.mods.QuickShulkerBridge.blockForeignSchematicPick(player, stack);
             }
-            active.takeItOutRequests.add(stack.getItem());
-            return true;
+            return false;
         }
         public static boolean handleEasyPlacePickBlock(LocalPlayer player, ItemStack stack) {
             assertSame(active.game.player, player);
@@ -473,7 +482,9 @@ public class LegacyEasyPlaceTargetTest {
     static final class HookLoader extends ClassLoader {
         HookLoader() { super(LegacyEasyPlaceTargetTest.class.getClassLoader()); }
         @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
-            if (!name.equals(MIXIN)) return super.loadClass(name, resolve);
+            if (!name.equals(MIXIN) && !name.equals("me.aleksilassila.litematica.printer.utils.mods.LitematicaUtils")) {
+                return super.loadClass(name, resolve);
+            }
             synchronized (getClassLoadingLock(name)) {
                 Class<?> type = findLoadedClass(name);
                 if (type == null) {
@@ -486,6 +497,7 @@ public class LegacyEasyPlaceTargetTest {
                                 call.owner = Type.getInternalName(Traces.class);
                             } else if (call.owner.equals("fi/dy/masa/litematica/world/SchematicWorldHandler")
                                     || call.owner.equals("me/aleksilassila/litematica/printer/utils/mods/QuickCraftUtils")
+                                    || call.owner.endsWith("/ManualEasyPlace")
                                     || call.owner.equals("me/aleksilassila/litematica/printer/utils/mods/QuickShulkerBridge")
                                     || call.name.equals("getValidBlockRange") || call.name.equals("easyPlaceIsPositionCached")
                                     || call.name.equals("easyPlaceIsTooFast") || call.name.equals("easyPlaceBlockChecksCancel")

@@ -149,7 +149,12 @@ final class MineCandidateRefreshFixture implements AutoCloseable {
 
     static final class CountingInventory extends Inventory {
         int mainListReads;
+        MiningInteractionRegressionTest.Player selectedHand;
         CountingInventory(Player player) { super(player, new EntityEquipment()); }
+        @Override public void setSelectedSlot(int slot) {
+            super.setSelectedSlot(slot);
+            if (selectedHand != null) selectedHand.held = getItem(slot);
+        }
         @Override public NonNullList<ItemStack> getNonEquipmentItems() {
             this.mainListReads++;
             return super.getNonEquipmentItems();
@@ -157,6 +162,9 @@ final class MineCandidateRefreshFixture implements AutoCloseable {
     }
 
     static final class CountingLevel extends MiningInteractionRegressionTest.Level {
+        @Override public net.minecraft.world.level.material.FluidState getFluidState(BlockPos pos) {
+            return getBlockState(pos).getFluidState();
+        }
         LevelChunkSection section;
         int trenchReads;
         Set<BlockPos> observedReads;
@@ -170,6 +178,12 @@ final class MineCandidateRefreshFixture implements AutoCloseable {
             }
             if (this.trenchWorld != null) return this.trenchWorld.getOrDefault(pos, Blocks.AIR.defaultBlockState());
             return section.getBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
+        }
+
+        @Override void predictDestroy(BlockPos pos) {
+            if (this.trenchWorld != null) this.state = this.getBlockState(pos);
+            super.predictDestroy(pos);
+            if (this.trenchWorld != null) this.trenchWorld.put(pos.immutable(), this.state);
         }
     }
 

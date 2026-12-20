@@ -68,7 +68,7 @@ final class ScanCandidateSourceFactory {
     ) {
         int scanLimit = unbounded ? Integer.MAX_VALUE : this.getScanLimit(scanGuardLimit);
         ScanMetricsAccumulator metrics = this.sessions.metrics(metricsOwnerKey);
-        PrinterBox sourceBounds = enclosingBox(sourceBoxes);
+        PrinterBox sourceBounds = PrinterBox.enclosing(sourceBoxes);
         if (sourceBounds == null) {
             return List.of();
         }
@@ -141,9 +141,7 @@ final class ScanCandidateSourceFactory {
                         boolean budgetHit = false;
                         try {
                             while (this.considered < scanLimit) {
-                                if (!unbounded
-                                        && ScanCandidateSourceFactory.this.budget.isExceeded(
-                                        metricsOwnerKey, budgetStart)) {
+                                if (!unbounded && ScanCandidateSourceFactory.this.budget.isExceeded(budgetStart)) {
                                     budgetHit = true;
                                     break;
                                 }
@@ -158,8 +156,7 @@ final class ScanCandidateSourceFactory {
                                 Candidate candidate = session.next(
                                         this.observation,
                                         tickTime,
-                                        () -> !unbounded && ScanCandidateSourceFactory.this.budget.isExceeded(
-                                                metricsOwnerKey, budgetStart),
+                                        () -> !unbounded && ScanCandidateSourceFactory.this.budget.isExceeded(budgetStart),
                                         preFilter,
                                         unbounded,
                                         () -> unbounded || ScanCandidateSourceFactory.this.budget.tryAdvance()
@@ -201,7 +198,7 @@ final class ScanCandidateSourceFactory {
                             }
                         } finally {
                             if (!unbounded) {
-                                ScanCandidateSourceFactory.this.budget.record(metricsOwnerKey, metrics, budgetStart);
+                                ScanCandidateSourceFactory.this.budget.record(metrics, budgetStart);
                             }
                             metrics.timing.finish(metricsOwnerKey, Stage.CANDIDATE_LOOKUP, lookupStart);
                         }
@@ -248,27 +245,5 @@ final class ScanCandidateSourceFactory {
 
     private int getScanLimit(int scanGuardLimit) {
         return scanGuardLimit > 0 ? scanGuardLimit : Integer.MAX_VALUE;
-    }
-
-    private static PrinterBox enclosingBox(List<PrinterBox> boxes) {
-        PrinterBox result = null;
-        for (PrinterBox box : boxes) {
-            if (box == null) {
-                continue;
-            }
-            if (result == null) {
-                result = box;
-                continue;
-            }
-            result = new PrinterBox(
-                    Math.min(result.minX, box.minX),
-                    Math.min(result.minY, box.minY),
-                    Math.min(result.minZ, box.minZ),
-                    Math.max(result.maxX, box.maxX),
-                    Math.max(result.maxY, box.maxY),
-                    Math.max(result.maxZ, box.maxZ)
-            );
-        }
-        return result;
     }
 }

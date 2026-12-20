@@ -1,10 +1,13 @@
 import groovy.json.JsonBuilder
 import groovy.json.JsonSlurper
-import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.jar.JarEntry
 import java.util.jar.JarInputStream
 import java.util.jar.JarOutputStream
+import java.util.zip.CRC32
+import java.util.zip.ZipFile
 
 plugins {
     id("java-library")
@@ -25,173 +28,78 @@ base {
     archivesName.set(modArchivesBaseName)
 }
 
-// 获取所有子项目（排除当前项目）
 val fabricSubprojects = rootProject.subprojects.filter { it.name != "fabricWrapper" }
 
-// 确保先评估所有子项目
 fabricSubprojects.forEach {
     evaluationDependsOn(":${it.name}")
 }
 
-fun rewriteJar(jarFile: File, transformer: (String, Boolean, ByteArray) -> ByteArray?) {
-    val tmpFile = File(jarFile.parentFile, "${jarFile.name}.tmp")
-    val seenEntries = HashSet<String>()
-
+// Standalone mods keep their usual compression. Inside the universal JAR the outer
+// DEFLATE stream can compress across class files if the inner entries are stored.
+fun writeEmbeddedJar(jarFile: File, sharedResources: Set<String>, sharedLibraries: Set<String>) {
+    val tmp = File(jarFile.parentFile, "${jarFile.name}.tmp")
+    val seen = HashSet<String>()
     JarInputStream(jarFile.inputStream().buffered()).use { input ->
-        JarOutputStream(tmpFile.outputStream().buffered()).use { output ->
-            var entry = input.nextJarEntry
-            while (entry != null) {
-                val entryName = entry.name
-                if (seenEntries.add(entryName)) {
-                    val bytes = if (entry.isDirectory) {
-                        ByteArray(0)
-                    } else {
-                        val buffer = ByteArrayOutputStream()
-                        input.copyTo(buffer)
-                        buffer.toByteArray()
-                    }
-
-                    val transformed = transformer(entryName, entry.isDirectory, bytes)
-                    if (transformed != null) {
-                        val newEntry = JarEntry(entryName)
-                        if (entry.time >= 0) {
-                            newEntry.time = entry.time
-                        }
-                        output.putNextEntry(newEntry)
-                        if (!entry.isDirectory) {
-                            output.write(transformed)
-                        }
-                        output.closeEntry()
+        JarOutputStream(tmp.outputStream().buffered()).use { output ->
+            while (true) {
+                val entry = input.nextJarEntry ?: break
+                val name = entry.name
+                if (!seen.add(name) || name in sharedLibraries || sharedResources.any { name.startsWith(it) }) continue
+                var bytes = input.readBytes()
+                if (name == "fabric.mod.json" && sharedLibraries.isNotEmpty()) {
+                    @Suppress("UNCHECKED_CAST")
+                    val metadata = JsonSlurper().parse(bytes) as MutableMap<String, Any>
+                    val jars = metadata["jars"] as? List<*>
+                    if (jars != null) {
+                        val remaining = jars.filterNot { (it as? Map<*, *>)?.get("file") in sharedLibraries }
+                        if (remaining.isEmpty()) metadata.remove("jars") else metadata["jars"] = remaining
+                        bytes = JsonBuilder(metadata).toPrettyString().toByteArray(Charsets.UTF_8)
                     }
                 }
-                input.closeEntry()
-                entry = input.nextJarEntry
-            }
-        }
-    }
-
-    tmpFile.copyTo(jarFile, overwrite = true)
-    tmpFile.delete()
-}
-
-fun stripJarResources(jarFile: File, prefixes: Set<String>) {
-    if (prefixes.isEmpty()) {
-        return
-    }
-
-    rewriteJar(jarFile) { entryName, _, bytes ->
-        val shouldDrop = prefixes.any { prefix ->
-            entryName == prefix || entryName.startsWith(prefix)
-        }
-        if (shouldDrop) null else bytes
-    }
-}
-
-fun collectNestedLibs(jarFile: File): Set<String> {
-    val libs = LinkedHashSet<String>()
-    JarInputStream(jarFile.inputStream().buffered()).use { input ->
-        var entry = input.nextJarEntry
-        while (entry != null) {
-            if (!entry.isDirectory && entry.name.startsWith("META-INF/jars/") && entry.name.endsWith(".jar")) {
-                libs.add(File(entry.name).name)
-            }
-            input.closeEntry()
-            entry = input.nextJarEntry
-        }
-    }
-    return libs
-}
-
-fun extractNestedLib(jarFile: File, libName: String, targetFile: File): Boolean {
-    JarInputStream(jarFile.inputStream().buffered()).use { input ->
-        var entry = input.nextJarEntry
-        while (entry != null) {
-            if (!entry.isDirectory && entry.name.startsWith("META-INF/jars/") && File(entry.name).name == libName) {
-                targetFile.parentFile.mkdirs()
-                targetFile.outputStream().buffered().use { output ->
-                    input.copyTo(output)
+                val stored = JarEntry(name).apply {
+                    if (entry.time >= 0) time = entry.time
+                    method = JarEntry.STORED
+                    size = bytes.size.toLong()
+                    compressedSize = size
+                    crc = CRC32().apply { update(bytes) }.value
                 }
-                input.closeEntry()
-                return true
+                output.putNextEntry(stored)
+                output.write(bytes)
+                output.closeEntry()
             }
-            input.closeEntry()
-            entry = input.nextJarEntry
         }
     }
-    return false
+    Files.move(tmp.toPath(), jarFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
 }
 
-fun removeNestedLibsFromJar(jarFile: File, libNamesToRemove: Set<String>) {
-    if (libNamesToRemove.isEmpty()) {
-        return
-    }
-
-    rewriteJar(jarFile) { entryName, _, bytes ->
-        if (entryName.startsWith("META-INF/jars/") && entryName.endsWith(".jar") && File(entryName).name in libNamesToRemove) {
-            null
-        } else if (entryName == "fabric.mod.json") {
-            @Suppress("UNCHECKED_CAST")
-            val jsonContent = JsonSlurper().parseText(String(bytes, Charsets.UTF_8)) as MutableMap<String, Any>
-            @Suppress("UNCHECKED_CAST")
-            val jars = jsonContent["jars"] as? List<Map<String, String>>
-
-            if (jars != null) {
-                val filteredJars = jars.filterNot { jar ->
-                    val file = jar["file"]
-                    file != null && File(file).name in libNamesToRemove
-                }
-
-                if (filteredJars.isEmpty()) {
-                    jsonContent.remove("jars")
-                } else {
-                    jsonContent["jars"] = filteredJars
-                }
-
-                JsonBuilder(jsonContent).toPrettyString().toByteArray(Charsets.UTF_8)
-            } else {
-                bytes
-            }
-        } else {
-            bytes
-        }
-    }
+fun nestedLibraries(jarFile: File): Map<String, ByteArray> = ZipFile(jarFile).use { zip ->
+    zip.entries().asSequence()
+        .filter { it.name == "META-INF/jars/${File(it.name).name}" && it.name.endsWith(".jar") }
+        .associate { it.name to zip.getInputStream(it).use { stream -> stream.readBytes() } }
 }
 
-fun optimizeWrapperSubmoduleJars(jarsDir: File, sharedResourcePrefixes: Set<String>) {
-    val jarFiles = jarsDir.listFiles { file ->
-        file.isFile && file.name.endsWith(".jar") &&
-                !file.name.contains("-dev.jar") &&
-                !file.name.contains("-sources.jar") &&
-                !file.name.contains("-shadow.jar")
-    }?.toList().orEmpty().sortedBy { it.name }
+fun distributionJars(directory: File): List<File> = directory.listFiles { file ->
+    file.isFile && file.name.endsWith(".jar") &&
+            !file.name.endsWith("-dev.jar") && !file.name.endsWith("-sources.jar") && !file.name.endsWith("-shadow.jar")
+}.orEmpty().sortedBy { it.name }
 
-    if (jarFiles.isEmpty()) {
-        return
+fun optimizeWrapperSubmoduleJars(jarsDir: File, sharedResources: Set<String>) {
+    val mods = distributionJars(jarsDir)
+    if (mods.isEmpty()) return
+
+    val shared = nestedLibraries(mods.first()).toMutableMap()
+    for (mod in mods.drop(1)) {
+        if (shared.isEmpty()) break
+        val nested = nestedLibraries(mod)
+        shared.entries.removeIf { (path, bytes) -> !bytes.contentEquals(nested[path]) }
     }
-
-    jarFiles.forEach { jarFile ->
-        stripJarResources(jarFile, sharedResourcePrefixes)
-    }
-
-    val commonNestedLibs = jarFiles
-        .map { collectNestedLibs(it) }
-        .reduceOrNull { acc, libs -> acc.intersect(libs).toCollection(LinkedHashSet()) }
-        .orEmpty()
-
-    commonNestedLibs.forEach { libName ->
-        val targetFile = File(jarsDir, libName)
-        if (!targetFile.exists()) {
-            extractNestedLib(jarFiles.first(), libName, targetFile)
-        }
-    }
-
-    jarFiles.forEach { jarFile ->
-        removeNestedLibsFromJar(jarFile, commonNestedLibs)
-    }
+    // Different bytes under the same filename stay with the version that supplied them.
+    shared.keys.removeIf { File(jarsDir, File(it).name).exists() }
+    for ((path, bytes) in shared) File(jarsDir, File(path).name).writeBytes(bytes)
+    for (mod in mods) writeEmbeddedJar(mod, sharedResources, shared.keys)
 }
 
 tasks {
-    // 收集子模块 JAR 文件任务
     register("collectSubModules") {
         description = "收集所有子模块的 JAR 文件"
         outputs.upToDateWhen { false }
@@ -199,7 +107,6 @@ tasks {
         val embeddedJarsDir = layout.buildDirectory.dir("tmp/submods/META-INF/jars")
         val standaloneJarsDir = layout.buildDirectory.dir("libs/jars")
 
-        // 构建并收集所有 Minecraft 子项目的独立 JAR。
         dependsOn(fabricSubprojects.map { it.tasks.named("buildAndCollect") })
 
         doFirst {
@@ -207,18 +114,12 @@ tasks {
             delete(standaloneJarsDir)
 
             // wrapper 内嵌 JAR 会做瘦身，独立版本 JAR 保持原始产物。
-            copy {
-                from(fabricSubprojects.map { sub ->
-                    sub.tasks.named("buildAndCollect").get().outputs.files
-                })
-                into(embeddedJarsDir)
-            }
-
-            copy {
-                from(fabricSubprojects.map { sub ->
-                    sub.tasks.named("buildAndCollect").get().outputs.files
-                })
-                into(standaloneJarsDir)
+            val jars = fabricSubprojects.map { it.tasks.named("buildAndCollect").get().outputs.files }
+            for (destination in listOf(embeddedJarsDir, standaloneJarsDir)) {
+                copy {
+                    from(jars)
+                    into(destination)
+                }
             }
 
             optimizeWrapperSubmoduleJars(
@@ -230,14 +131,12 @@ tasks {
         }
     }
 
-    // JAR 打包任务
     named<Jar>("jar") {
         outputs.upToDateWhen { false }
 
         from(layout.buildDirectory.dir("tmp/submods"))
     }
 
-    // 资源处理任务
     named<ProcessResources>("processResources") {
         outputs.upToDateWhen { false }
 
@@ -265,21 +164,8 @@ tasks {
         }
 
         doLast {
-            val jars = ArrayList<Map<String, String>>()
             val jarsDir = layout.buildDirectory.dir("tmp/submods/META-INF/jars").get().asFile
-
-            if (jarsDir.exists() && jarsDir.isDirectory) {
-                val jarFiles = jarsDir.listFiles { file ->
-                    file.isFile && file.name.endsWith(".jar") &&
-                            !file.name.contains("-dev.jar") &&
-                            !file.name.contains("-sources.jar") &&
-                            !file.name.contains("-shadow.jar")
-                }
-
-                jarFiles?.sortedBy { it.name }?.forEach { jarFile ->
-                    jars.add(mapOf("file" to "META-INF/jars/${jarFile.name}"))
-                }
-            }
+            val jars = distributionJars(jarsDir).map { mapOf("file" to "META-INF/jars/${it.name}") }
 
             val minecraftVersions = mutableListOf<String>()
             fabricSubprojects.forEach { subproject ->
@@ -294,7 +180,6 @@ tasks {
                 }
             }
 
-            // 更新 fabric.mod.json 文件
             val jsonFile = layout.buildDirectory.file("resources/main/fabric.mod.json").get().asFile
             if (jsonFile.exists()) {
                 val slurper = JsonSlurper()
@@ -302,15 +187,12 @@ tasks {
                 @Suppress("UNCHECKED_CAST")
                 val jsonContent = slurper.parse(jsonFile) as MutableMap<String, Any>
 
-                // 设置 jars 数组
                 jsonContent["jars"] = jars
 
-                // 更新 Minecraft 依赖
                 @Suppress("UNCHECKED_CAST")
                 val depends = jsonContent["depends"] as? MutableMap<String, Any>
                 depends?.put("minecraft", minecraftVersions)
 
-                // 写回文件
                 val builder = JsonBuilder(jsonContent)
                 jsonFile.bufferedWriter().use { writer ->
                     writer.write(builder.toPrettyString())

@@ -2,8 +2,11 @@ package me.aleksilassila.litematica.printer.mixin.printer.mc;
 
 import me.aleksilassila.litematica.printer.render.Render2D;
 import me.aleksilassila.litematica.printer.render.HudVisibilityPolicy;
+import me.aleksilassila.litematica.printer.render.ModeSwitchOverlay;
+import me.aleksilassila.litematica.printer.render.SchematicProgressHud;
 import me.aleksilassila.litematica.printer.utils.render.Render2DUtils;
 import me.aleksilassila.litematica.printer.config.Configs;
+import me.aleksilassila.litematica.printer.config.ProgressHudConfig;
 import net.minecraft.client.Minecraft;
 //#if MC >= 260200
 //$$ import net.minecraft.client.gui.Hud;
@@ -35,21 +38,24 @@ public abstract class MixinGui {
 
     private void hookRenderHud(GuiGraphicsExtractor guiGraphics, DeltaTracker deltaTracker, CallbackInfo ci) {
         Minecraft mc = Minecraft.getInstance();
-        if (mc.player == null || mc.level == null || mc.player.isSpectator()
-                || !HudVisibilityPolicy.shouldRender(
-                        Configs.Core.WORK_SWITCH.getBooleanValue(),
-                        Configs.Core.RENDER_HUD.getBooleanValue(),
-                        Configs.Core.MISSING_MATERIAL_HUD.getBooleanValue()
-                )) {
-            return;
+        if (mc.player == null || mc.level == null) return;
+        boolean printerHud = !mc.player.isSpectator() && HudVisibilityPolicy.shouldRender(
+                Configs.Core.WORK_SWITCH.getBooleanValue(),
+                Configs.Core.RENDER_HUD.getBooleanValue(),
+                Configs.Core.MISSING_MATERIAL_HUD.getBooleanValue());
+        //#if MC >= 260200
+        //$$ boolean progressHud = ProgressHudConfig.ENABLED.getBooleanValue() && !((Hud) (Object) this).isHidden();
+        //#else
+        boolean progressHud = ProgressHudConfig.ENABLED.getBooleanValue() && !mc.options.hideGui;
+        //#endif
+        if (printerHud || progressHud) {
+            Render2DUtils.initGuiGraphics(guiGraphics);
+            int width = mc.getWindow().getGuiScaledWidth();
+            int height = mc.getWindow().getGuiScaledHeight();
+            if (printerHud) Render2D.INSTANCE.render(width, height);
+            if (progressHud) SchematicProgressHud.INSTANCE.render(mc, width, height);
         }
-
-        // 初始化渲染矩阵
-        Render2DUtils.initGuiGraphics(guiGraphics);
-
-        float scaledWidth = mc.getWindow().getGuiScaledWidth();
-        float scaledHeight = mc.getWindow().getGuiScaledHeight();
-        Render2D.INSTANCE.render(scaledWidth, scaledHeight);
+        ModeSwitchOverlay.INSTANCE.render(guiGraphics, mc);
     }
     // @formatter:on
 }

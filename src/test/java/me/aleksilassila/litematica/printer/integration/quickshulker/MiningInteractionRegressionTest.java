@@ -1,6 +1,7 @@
 //#if MC == 260100 || MC == 260300
 package me.aleksilassila.litematica.printer.integration.quickshulker;
 
+import me.aleksilassila.litematica.printer.testsupport.UnsafeTestAccess;
 import me.aleksilassila.litematica.printer.config.Configs;
 import me.aleksilassila.litematica.printer.interaction.*;
 import me.aleksilassila.litematica.printer.integration.tweakeroo.TweakerooToolSwitchPort;
@@ -47,16 +48,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 class MiningInteractionRegressionTest {
     @BeforeAll static void bootstrap() { InventoryRegressionTest.bootstrap(); }
     static final BlockPos TARGET = new BlockPos(2, 64, 2);
-    static final sun.misc.Unsafe U;
-    static {
-        try { var f = sun.misc.Unsafe.class.getDeclaredField("theUnsafe"); f.setAccessible(true); U = (sun.misc.Unsafe) f.get(null); }
-        catch (Exception e) { throw new RuntimeException(e); }
-    }
-    static <T> T alloc(Class<T> t) throws Exception { return t.cast(U.allocateInstance(t)); }
-    @SuppressWarnings("removal")
+    static <T> T alloc(Class<T> t) throws Exception { return UnsafeTestAccess.allocate(t); }
     static void set(Object o, Class<?> t, String n, Object v) throws Exception {
         var f = t.getDeclaredField(n); f.setAccessible(true);
-        if (Modifier.isStatic(f.getModifiers())) U.putObject(U.staticFieldBase(f), U.staticFieldOffset(f), v);
+        if (Modifier.isStatic(f.getModifiers())) UnsafeTestAccess.setStaticReference(f, v);
         else f.set(o, v);
     }
     static Object get(Object o, Class<?> t, String n) throws Exception {
@@ -90,7 +85,11 @@ class MiningInteractionRegressionTest {
     }
     static class Sounds extends SoundManager {
         Sounds() { super(null); }
-        @Override public SoundEngine.PlayResult play(SoundInstance sound) { return null; }
+        List<SoundInstance> played;
+        @Override public SoundEngine.PlayResult play(SoundInstance sound) {
+            played.add(sound);
+            return null;
+        }
     }
     static class Tutorial extends net.minecraft.client.tutorial.Tutorial {
         Tutorial() { super(null, null); }
@@ -161,6 +160,7 @@ class MiningInteractionRegressionTest {
     }
     static class GameMode extends MultiPlayerGameMode implements MiningInteractionPort, MultiPlayerGameModeExtension {
         GameMode() { super(null, null); }
+        @Override public void litematica_printer$recordSentHotbarSlot(int slot) { }
         Port port;
         MiningInteractionController controller;
         @Override public Minecraft client() { return port.client(); }
@@ -254,7 +254,9 @@ class MiningInteractionRegressionTest {
             set(client.gameMode, MultiPlayerGameMode.class, "minecraft", client);
             set(client.gameMode, MultiPlayerGameMode.class, "connection", connection);
             set(client.gameMode, MultiPlayerGameMode.class, "localPlayerMode", net.minecraft.world.level.GameType.SURVIVAL);
-            set(client, Minecraft.class, "soundManager", alloc(Sounds.class));
+            Sounds sounds = alloc(Sounds.class);
+            sounds.played = new ArrayList<>();
+            set(client, Minecraft.class, "soundManager", sounds);
             set(client, Minecraft.class, "tutorial", alloc(Tutorial.class));
             set(null, Minecraft.class, "instance", client);
             set(null, NetworkUtils.class, "client", client);
@@ -538,6 +540,30 @@ class MiningInteractionRegressionTest {
             assertFalse(f.controller.isPendingDelayedDestroy(TARGET));
             assertEquals(BlockBreakResult.COMPLETED, f.mine());
             assertEquals(2, f.connection.packets.size());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1.2, false, 1", "0.2, false, 1", "0.8, false, 0", "1.2, true, 0", "0.2, true, 0"})
+    void onlyBreaksWithoutLocalRemovalPlayAnExplicitBreakSound(float delta, boolean delayed, int localDestroys)
+            throws Exception {
+        try (var f = new Fixture(delta, delayed)) {
+            var soundType = f.level.state.getSoundType();
+            BlockBreakResult result = f.mine();
+            for (int tick = 1; tick <= 5 && f.connection.packets.size() < 2; tick++) {
+                f.level.tick = tick;
+                result = f.mine();
+            }
+
+            assertEquals(List.of(ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
+                    ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK), actions(f));
+            assertEquals(localDestroys, f.port.localDestroys);
+            assertEquals(localDestroys == 1, f.level.state.isAir());
+            assertNotEquals(BlockBreakResult.FAILED, result);
+            var played = ((Sounds) f.client.getSoundManager()).played;
+            assertTrue(played.stream().anyMatch(sound -> sound.getIdentifier().equals(soundType.getHitSound().location())));
+            assertEquals(1 - localDestroys, played.stream()
+                    .filter(sound -> sound.getIdentifier().equals(soundType.getBreakSound().location())).count());
         }
     }
 

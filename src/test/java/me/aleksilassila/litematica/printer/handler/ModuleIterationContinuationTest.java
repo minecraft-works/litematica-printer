@@ -17,6 +17,8 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.server.Bootstrap;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
@@ -29,6 +31,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
+import static me.aleksilassila.litematica.printer.testsupport.UnsafeTestAccess.allocate;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -45,10 +48,11 @@ class ModuleIterationContinuationTest {
         Bootstrap.bootStrap();
     }
 
-    @Test
-    void lookOwnerStopsBeforeTheCandidateSourceIsProbedOrConsumed() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"other", "print"})
+    void lookOwnerStopsBeforeTheCandidateSourceIsProbedOrConsumed(String owner) throws Exception {
         try (var fixture = new Fixture(FIRST)) {
-            assertTrue(fixture.broker.tryAcquire("other", EnumSet.of(ResourceLease.LOOK), 0L));
+            assertTrue(fixture.broker.tryAcquire(owner, EnumSet.of(ResourceLease.LOOK), 0L));
 
             var outcome = fixture.run();
 
@@ -58,7 +62,7 @@ class ModuleIterationContinuationTest {
             assertTrue(fixture.module.inspected.isEmpty());
             assertTrue(fixture.module.targets.hasRunnableWork());
 
-            fixture.broker.releaseOwner("other");
+            fixture.broker.releaseOwner(owner);
             fixture.run();
             assertEquals(List.of(FIRST), fixture.module.executed);
         }
@@ -227,16 +231,16 @@ class ModuleIterationContinuationTest {
     private static final class Fixture implements AutoCloseable {
         final ScanCache cache = new ScanCache();
         final ActionBroker broker = new ActionBroker(() -> RuntimeEpoch.INITIAL, () -> null, null);
+        final ScanEngine engine = new ScanEngine(() -> RuntimeEpoch.INITIAL, () -> null, this.cache);
         final TestModule module;
 
         Fixture(BlockPos... positions) throws Exception {
             this.module = allocate(TestModule.class);
             set(this.module, "id", "print");
             set(this.module, "timing", RuntimeTiming.disabled());
-            ScanEngine engine = new ScanEngine(() -> RuntimeEpoch.INITIAL, () -> null, this.cache);
-            set(this.module, "scanEngine", engine);
+            set(this.module, "scanEngine", this.engine);
             set(this.module, "actionBroker", this.broker);
-            SortedSchematicTargetQueue queue = new SortedSchematicTargetQueue(engine);
+            SortedSchematicTargetQueue queue = new SortedSchematicTargetQueue(this.engine);
             this.module.targets = new PrintTargetScheduler(queue, () -> {});
             this.module.targets.setSortedMode(true);
             this.module.source = new CountingSource(queue);
@@ -262,24 +266,10 @@ class ModuleIterationContinuationTest {
         }
 
         void recordDiscovery(AtomicLong clock, long nanos) {
-            try {
-                Field budgetField = ScanCache.class.getDeclaredField("budget");
-                budgetField.setAccessible(true);
-                Object budget = budgetField.get(this.cache);
-                Field sessionsField = ScanCache.class.getDeclaredField("sessions");
-                sessionsField.setAccessible(true);
-                Object sessions = sessionsField.get(this.cache);
-                var metricsMethod = sessions.getClass().getDeclaredMethod("metrics", String.class);
-                metricsMethod.setAccessible(true);
-                Object metrics = metricsMethod.invoke(sessions, "prefetch");
-                long started = clock.get();
+            this.engine.budgetClassification("prefetch", pos -> {
                 clock.addAndGet(nanos);
-                var record = budget.getClass().getDeclaredMethod("record", String.class, metrics.getClass(), long.class);
-                record.setAccessible(true);
-                record.invoke(budget, "prefetch", metrics, started);
-            } catch (ReflectiveOperationException failure) {
-                throw new AssertionError("The real scan accounting fixture must remain connected", failure);
-            }
+                return true;
+            }).test(BlockPos.ZERO);
         }
 
         @Override
@@ -375,11 +365,5 @@ class ModuleIterationContinuationTest {
         Field field = FeatureModuleBase.class.getDeclaredField(name);
         field.setAccessible(true);
         field.set(target, value);
-    }
-
-    private static <T> T allocate(Class<T> type) throws Exception {
-        Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return type.cast(((sun.misc.Unsafe) field.get(null)).allocateInstance(type));
     }
 }

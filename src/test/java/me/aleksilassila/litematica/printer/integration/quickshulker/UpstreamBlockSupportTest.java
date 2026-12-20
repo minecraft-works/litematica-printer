@@ -1,25 +1,72 @@
 //#if MC == 260100 || MC == 260300
 package me.aleksilassila.litematica.printer.integration.quickshulker;
 
+import me.aleksilassila.litematica.printer.config.Configs;
 import me.aleksilassila.litematica.printer.guide.Guides;
 import me.aleksilassila.litematica.printer.printer.SchematicBlockContext;
 import me.aleksilassila.litematica.printer.printer.action.Action;
 import me.aleksilassila.litematica.printer.printer.action.ClickAction;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.tags.FluidTags;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.material.Fluids;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.HashMap;
+import java.util.List;
 
 import static me.aleksilassila.litematica.printer.integration.quickshulker.MiningInteractionRegressionTest.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class UpstreamBlockSupportTest {
     @BeforeAll static void bootstrap() { InventoryRegressionTest.bootstrap(); }
+
+    @Test void firstTurtleEggAtMinimumHeightUsesOrdinaryPlacementAndFurtherEggsClickTheNest() throws Exception {
+        boolean oldAir = Configs.Print.PLACE_IN_AIR.getBooleanValue();
+        try (var f = new Fixture(1f, false)) {
+            BlockState one = Blocks.TURTLE_EGG.defaultBlockState();
+            BlockState four = one.setValue(BlockStateProperties.EGGS, 4);
+            BlockPos pos = new BlockPos(0, f.level.getMinY(), 0);
+            f.level.states = new HashMap<>();
+            f.level.states.put(pos, Blocks.AIR.defaultBlockState());
+            for (Direction side : Direction.values()) {
+                f.level.states.put(pos.relative(side), Blocks.AIR.defaultBlockState());
+            }
+            f.level.states.put(pos.below(), Blocks.VOID_AIR.defaultBlockState());
+
+            var context = new SchematicBlockContext(f.client, f.level, alloc(DoublePlantUpperRecoveryTest.Schematic.class), pos);
+            set(context, SchematicBlockContext.class, "requiredState", four);
+            var guides = new Guides();
+            Configs.Print.PLACE_IN_AIR.setBooleanValue(true);
+            Action first = guides.buildAction(context).orElseThrow();
+            assertNotNull(first.getValidSide(f.level, pos));
+            Configs.Print.PLACE_IN_AIR.setBooleanValue(false);
+            assertNull(first.getValidSide(f.level, pos));
+            f.level.states.put(pos.west(), Blocks.STONE.defaultBlockState());
+            assertEquals(Direction.WEST, first.getValidSide(f.level, pos));
+            set(context, SchematicBlockContext.class, "currentState", one);
+            assertInstanceOf(ClickAction.class, guides.buildAction(context).orElseThrow());
+            set(context, SchematicBlockContext.class, "currentState", four);
+            assertTrue(guides.buildAction(context).isEmpty());
+        } finally {
+            Configs.Print.PLACE_IN_AIR.setBooleanValue(oldAir);
+        }
+    }
 
     @Test void aKelpStemUsesTheObtainableKelpItemInSourceWater() throws Exception {
         try (var f = new Fixture(1f, false)) {
@@ -34,6 +81,31 @@ class UpstreamBlockSupportTest {
         try (var f = new Fixture(1f, false)) {
             assertNull(build(f, Blocks.KELP.defaultBlockState(), Blocks.KELP_PLANT.defaultBlockState()));
             assertFalse(f.interactions.isBreakPending(TARGET));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"kelp,0,true", "seagrass,0,true", "kelp,8,true", "seagrass,8,true",
+            "kelp,1,false", "seagrass,1,false"})
+    void aquaticPlantsUseTheSameWaterAmountAsVanilla(String plant, int waterLevel, boolean accepted) throws Exception {
+        var block = plant.equals("kelp") ? Blocks.KELP : Blocks.SEAGRASS;
+        var item = plant.equals("kelp") ? Items.KELP : Items.SEAGRASS;
+        var water = Blocks.WATER.defaultBlockState().setValue(BlockStateProperties.LEVEL, waterLevel);
+        var fluid = BuiltInRegistries.FLUID.wrapAsHolder(water.getFluidState().getType());
+        var oldTags = fluid.tags().toList();
+        var bind = Holder.Reference.class.getDeclaredMethod("bindTags", java.util.Collection.class);
+        bind.setAccessible(true);
+        try (var f = new Fixture(1f, false)) {
+            bind.invoke(fluid, List.of(FluidTags.WATER));
+            var action = build(f, water, block.defaultBlockState());
+            set(f.level, net.minecraft.world.level.Level.class, "random", RandomSource.create(42));
+            var hit = new BlockHitResult(Vec3.atCenterOf(TARGET), Direction.UP, TARGET, false);
+            var placement = new BlockPlaceContext(f.player, InteractionHand.MAIN_HAND, new ItemStack(item), hit);
+            assertEquals(TARGET, placement.getClickedPos());
+            assertEquals(accepted, block.getStateForPlacement(placement) != null, "Vanilla is the placement reference");
+            assertEquals(accepted, action != null, "The guide should accept the same water as vanilla");
+        } finally {
+            bind.invoke(fluid, oldTags);
         }
     }
 
@@ -117,7 +189,9 @@ class UpstreamBlockSupportTest {
                     net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER));
         }
         f.level.states.put(TARGET.above(), grass || dripleaf ? Blocks.AIR.defaultBlockState() : Blocks.WATER.defaultBlockState());
-        var schematic = alloc(DoublePlantUpperRecoveryTest.Schematic.class);
+        // A two-block plant fixture must include its actual planned upper half.
+        var schematic = grass ? alloc(TallPlantSchematic.class) : alloc(DoublePlantUpperRecoveryTest.Schematic.class);
+        if (schematic instanceof TallPlantSchematic tall) tall.lower = required;
         var context = new SchematicBlockContext(f.client, f.level, schematic, TARGET);
         set(context, SchematicBlockContext.class, "currentState", current);
         set(context, SchematicBlockContext.class, "requiredState", required);
@@ -138,6 +212,16 @@ class UpstreamBlockSupportTest {
             bind.invoke(water, oldWaterTags);
             bind.invoke(soil, oldSoilTags);
             bind.invoke(clay, oldClayTags);
+        }
+    }
+
+    static class TallPlantSchematic extends DoublePlantUpperRecoveryTest.Schematic {
+        BlockState lower;
+        @Override public BlockState getBlockState(BlockPos pos) {
+            if (pos.equals(TARGET)) return lower;
+            if (pos.equals(TARGET.above())) return lower.setValue(BlockStateProperties.DOUBLE_BLOCK_HALF,
+                    net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER);
+            return Blocks.AIR.defaultBlockState();
         }
     }
 

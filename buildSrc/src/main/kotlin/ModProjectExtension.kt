@@ -1,7 +1,6 @@
 import org.gradle.api.GradleException
 import org.gradle.api.JavaVersion
 import org.gradle.api.Project
-import java.io.File
 
 fun Project.propOrNull(key: String) = findProperty(key)
 fun Project.prop(key: String) = propOrNull(key) ?: throw GradleException("buildSrc: 属性 $key 未配置/值为空")
@@ -9,14 +8,6 @@ fun Project.prop(key: String) = propOrNull(key) ?: throw GradleException("buildS
 fun Project.propStrOrNull(key: String): String? = propOrNull(key)?.toString()
 fun Project.propStr(key: String): String = propStrOrNull(key)
     ?: throw GradleException("buildSrc: 属性 $key 未配置/值为空，或无法转换为字符串")
-
-fun Project.downloadDependencyMod(downloadUrl: String, fileName: String? = null): File? {
-    return rootProject.downloadFile(
-        downloadUrl = downloadUrl,
-        outputDirPath = "${rootProject.projectDir}/libs",
-        fileName = fileName
-    )
-}
 
 val Project.modId get() = propStr("mod_id")
 val Project.wrapperModId get() = "$modId-wrapper"
@@ -40,33 +31,31 @@ val Project.malilib get() = propStrOrNull("malilib")
 val Project.litematica get() = propStrOrNull("litematica")
 
 val Project.lombokVersion get() = propStr("lombok_version")
-val Project.githubRunNumber get() = System.getenv("GITHUB_RUN_NUMBER")?.takeIf { it.isNotBlank() }
-val Project.isReleaseWorkflow get() = System.getenv("IS_THIS_RELEASE")?.equals("true", ignoreCase = true) == true
-
+// Only an explicit release tag changes the version. Keep the old Forgejo input compatible.
 private val Project.ciBuildVersion: String?
-    get() = githubRunNumber?.let { buildNumber ->
-        if (isReleaseWorkflow) "beta$buildNumber" else "dev$buildNumber"
-    }
+    get() = propStrOrNull("releaseTag") ?: propStrOrNull("forgejoReleaseTag")
 
 val Project.javaVersion get() = if (mcVersionInt == 12111) JavaVersion.VERSION_21 else JavaVersion.VERSION_25
 val Project.mixinJavaVersion get() = "JAVA_${javaVersion}"
 
-val Project.fullProjectVersion: String get() {
-    return ciBuildVersion ?: "$modVersion-local"
-}
+private val Project.modVersionFlavor: String
+    get() = modVersion.substringAfter('-', "")
 
 private val Project.modVersionFlavorSuffix: String
-    get() = modVersion.substringAfter('-', "").let { if (it.isEmpty()) "" else "-$it" }
+    get() = modVersionFlavor.let { if (it.isEmpty()) "" else "-$it" }
+
+val Project.fullProjectVersion: String get() {
+    val buildVersion = ciBuildVersion ?: return modVersion
+    return if (modVersionFlavor.isEmpty()) buildVersion else "$modVersionFlavor-$buildVersion"
+}
 
 val Project.artifactVersion: String get() {
-    val buildNumber = githubRunNumber
-    val baseVersion = mcVersion ?: modVersion.substringBefore('-')
-    val flavorSuffix = modVersionFlavorSuffix
-    return when {
-        buildNumber != null && isReleaseWorkflow -> "$baseVersion$flavorSuffix-beta$buildNumber"
-        buildNumber != null -> "$baseVersion$flavorSuffix-dev$buildNumber"
-        else -> "$baseVersion$flavorSuffix-local"
+    val buildVersion = ciBuildVersion
+    if (buildVersion == null) {
+        return mcVersion?.let { "$modVersion-mc$it" } ?: modVersion
     }
+    val baseVersion = mcVersion ?: modVersion.substringBefore('-')
+    return "$baseVersion$modVersionFlavorSuffix-$buildVersion"
 }
 
 val Project.placeholderProps: Map<String, Any?>

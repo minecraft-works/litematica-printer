@@ -21,7 +21,7 @@ final class TrenchFillState {
     private final Map<BlockPos, Long> inFlight = new HashMap<>();
     private final Map<BlockPos, Object> queuedAttempts = new HashMap<>();
     private final Map<BlockPos, Long> retryAt = new HashMap<>();
-    private final Set<BlockPos> materialWaiting = new LinkedHashSet<>();
+    private final Set<BlockPos> inventoryWaiting = new LinkedHashSet<>();
     private List<PrinterBox> scopeBoxes = List.of();
     private int sentThisTick;
     private long budgetTick = Long.MIN_VALUE;
@@ -35,7 +35,7 @@ final class TrenchFillState {
         this.inFlight.clear();
         this.queuedAttempts.clear();
         this.retryAt.clear();
-        this.materialWaiting.clear();
+        this.inventoryWaiting.clear();
         this.scopeBoxes = List.of();
         this.sentThisTick = 0;
         this.budgetTick = Long.MIN_VALUE;
@@ -83,7 +83,7 @@ final class TrenchFillState {
         for (BlockPos pos : this.fillTargets) {
             if (this.inFlight.containsKey(pos) || this.queuedAttempts.containsKey(pos) || protectedTarget.test(pos)) continue;
             if (!reachable.test(pos) || this.retryAt.getOrDefault(pos, Long.MIN_VALUE) > now
-                    || this.materialWaiting.contains(pos)) {
+                    || this.inventoryWaiting.contains(pos)) {
                 cold.add(pos);
                 if (cold.size() == limit) return cold;
             }
@@ -101,20 +101,28 @@ final class TrenchFillState {
     /** Refreshes the bounded retained set, without treating an unfinished source slice as complete. */
     void refreshScope(List<PrinterBox> sourceBoxes, long now, Predicate<BlockPos> isFluid,
                       Predicate<BlockPos> isTrenchBreakTarget) {
+        this.refreshBoxes(sourceBoxes);
+        this.fillTargets.removeIf(pos -> !this.inFlight.containsKey(pos)
+                && (!this.containsScope(pos) || !isFluid.test(pos)));
+        this.breakTargets.removeIf(pos -> !this.containsScope(pos) || !isTrenchBreakTarget.test(pos));
+        this.expireAttempts(now, isFluid);
+    }
+
+    private void refreshBoxes(List<PrinterBox> sourceBoxes) {
         if (!sourceBoxes.equals(this.scopeBoxes)) {
             this.scopeBoxes = List.copyOf(sourceBoxes);
             this.fillTargets.removeIf(pos -> !this.inFlight.containsKey(pos));
             this.breakTargets.clear();
             this.retryAt.clear();
-            this.materialWaiting.clear();
+            this.inventoryWaiting.clear();
         }
-        this.fillTargets.removeIf(pos -> !this.inFlight.containsKey(pos)
-                && (!this.containsScope(pos) || !isFluid.test(pos)));
-        this.breakTargets.removeIf(pos -> !this.containsScope(pos) || !isTrenchBreakTarget.test(pos));
+    }
+
+    private void expireAttempts(long now, Predicate<BlockPos> isFluid) {
         this.inFlight.entrySet().removeIf(entry -> !this.queuedAttempts.containsKey(entry.getKey())
                 && (!isFluid.test(entry.getKey()) || now - entry.getValue() > 40L));
-        this.retryAt.entrySet().removeIf(entry -> !this.fillTargets.contains(entry.getKey()) || entry.getValue() <= now);
-        this.materialWaiting.removeIf(pos -> !this.retryAt.containsKey(pos));
+        this.retryAt.entrySet().removeIf(entry -> !this.retains(entry.getKey()) || entry.getValue() <= now);
+        this.inventoryWaiting.removeIf(pos -> !this.retryAt.containsKey(pos));
     }
 
     boolean retains(BlockPos pos) {
@@ -177,17 +185,17 @@ final class TrenchFillState {
         return !this.inFlight.containsKey(pos) && this.retryAt.getOrDefault(pos, Long.MIN_VALUE) <= now;
     }
 
-    List<BlockPos> readyBreakTargets(Predicate<BlockPos> reachable) {
+    List<BlockPos> readyBreakTargets(long now, Predicate<BlockPos> reachable) {
         List<BlockPos> ready = new ArrayList<>();
         for (BlockPos pos : this.breakTargets) {
-            if (reachable.test(pos)) ready.add(pos);
+            if (this.canAttempt(pos, now) && reachable.test(pos)) ready.add(pos);
         }
         return ready;
     }
 
     BlockPos peekPriorityTarget(long now, Predicate<BlockPos> reachable) {
         for (BlockPos pos : this.breakTargets) {
-            if (reachable.test(pos)) return pos;
+            if (this.canAttempt(pos, now) && reachable.test(pos)) return pos;
         }
         for (BlockPos pos : this.fillTargets) {
             if (this.canAttempt(pos, now) && reachable.test(pos)) return pos;
@@ -214,21 +222,12 @@ final class TrenchFillState {
 
     void updateTargets(List<PrinterBox> sourceBoxes, Set<BlockPos> discovered,
                        Set<BlockPos> breakTargets, long now, Predicate<BlockPos> isFluid) {
-        if (!sourceBoxes.equals(this.scopeBoxes)) {
-            this.scopeBoxes = List.copyOf(sourceBoxes);
-            this.fillTargets.removeIf(pos -> !this.inFlight.containsKey(pos));
-            this.breakTargets.clear();
-            this.retryAt.clear();
-            this.materialWaiting.clear();
-        }
+        this.refreshBoxes(sourceBoxes);
         this.breakTargets.removeIf(pos -> !breakTargets.contains(pos));
         this.breakTargets.addAll(breakTargets);
         this.fillTargets.removeIf(pos -> !discovered.contains(pos) && !this.inFlight.containsKey(pos));
         discovered.stream().sorted(Comparator.comparingInt(BlockPos::getY)).forEach(this.fillTargets::add);
-        this.inFlight.entrySet().removeIf(entry -> !this.queuedAttempts.containsKey(entry.getKey())
-                && (!isFluid.test(entry.getKey()) || now - entry.getValue() > 40L));
-        this.retryAt.entrySet().removeIf(entry -> !this.fillTargets.contains(entry.getKey()) || entry.getValue() <= now);
-        this.materialWaiting.removeIf(pos -> !this.retryAt.containsKey(pos));
+        this.expireAttempts(now, isFluid);
     }
 
     void onBlockUpdated(BlockPos pos, boolean stillFluid) {
@@ -236,13 +235,13 @@ final class TrenchFillState {
         if (this.queuedAttempts.containsKey(pos)) return;
         if (this.inFlight.remove(pos) != null && !stillFluid) this.fillTargets.remove(pos);
         this.retryAt.remove(pos);
-        this.materialWaiting.remove(pos);
+        this.inventoryWaiting.remove(pos);
     }
 
     void removeFillTarget(BlockPos pos) {
         this.fillTargets.remove(pos);
         this.retryAt.remove(pos);
-        this.materialWaiting.remove(pos);
+        this.inventoryWaiting.remove(pos);
     }
 
     void removeBreakTarget(BlockPos pos) {
@@ -251,17 +250,17 @@ final class TrenchFillState {
 
     void defer(BlockPos pos, long retryTick) {
         this.retryAt.put(pos.immutable(), retryTick);
-        this.materialWaiting.remove(pos);
+        this.inventoryWaiting.remove(pos);
     }
 
-    void deferForMaterial(BlockPos pos, long retryTick) {
+    void deferForInventory(BlockPos pos, long retryTick) {
         this.defer(pos, retryTick);
-        this.materialWaiting.add(pos.immutable());
+        this.inventoryWaiting.add(pos.immutable());
     }
 
-    void onMaterialsAvailable() {
-        this.materialWaiting.forEach(this.retryAt::remove);
-        this.materialWaiting.clear();
+    void onInventoryAvailable() {
+        this.inventoryWaiting.forEach(this.retryAt::remove);
+        this.inventoryWaiting.clear();
     }
 
     Object reserveQueued(BlockPos pos, long now) {
@@ -269,7 +268,7 @@ final class TrenchFillState {
         this.queuedAttempts.put(pos.immutable(), attempt);
         this.inFlight.put(pos.immutable(), now);
         this.retryAt.remove(pos);
-        this.materialWaiting.remove(pos);
+        this.inventoryWaiting.remove(pos);
         return attempt;
     }
 
